@@ -1,0 +1,68 @@
+@startuml deploiement
+' Diagramme de déploiement UML - ESP32 LED Panel
+' Rendu : extension VS Code "PlantUML", ou https://www.plantuml.com/plantuml
+title Diagramme de déploiement - ESP32 LED Panel
+
+skinparam shadowing false
+skinparam defaultFontName Segoe UI
+skinparam node {
+  BackgroundColor #F4F5FA
+  BorderColor #5B4BDB
+}
+skinparam artifact {
+  BackgroundColor #FFFFFF
+  BorderColor #6B6F80
+}
+
+node "PC ou smartphone\n<<device>>" as phone {
+  node "Navigateur web\n<<execution environment>>" as browser {
+    artifact "App web Vue 3\n(SPA)" as spa
+  }
+}
+
+node "PC local (Windows)\n<<device>>" as pc {
+  node "Runtime natif Rust\n<<execution environment>>" as rust {
+    artifact "esp-led-manager\n(Axum, port 18080)" as server
+    component "API REST /api" as rest
+    component "WS /ws/app\n(état en direct)" as wsapp
+    component "WS /ws/device\n(objets)" as wsdev
+    component "Annonce mDNS\n_ledpanel._tcp" as mdns
+  }
+  folder "data/" as data {
+    file "devices.json" as devjson
+    file "media/index.json" as medjson
+    file "media/*.png|gif|jpg" as medfiles
+  }
+  artifact "front/dist\n(fichiers statiques)" as dist
+}
+
+node "Routeur Wi-Fi 2.4 GHz\n<<device>>" as router
+
+node "Panneau LED (afficheur)\nESP32-S3-DevKitC-1\n<<device>>" as disp {
+  artifact "firmware-display.bin\n(profil sum2030-2x32x32)" as fwd
+  node "Adaptateur HUB75\n(rev 2.2)" as hub
+  node "2× dalle 32×32 P6\nSUM2030 (chaîne 64×32)" as panels
+}
+
+node "Télécommande\nESP32-DevKitC (WROOM-32)\n<<device>>" as remote {
+  artifact "firmware-remote.bin" as fwr
+  node "6 boutons-poussoirs\n+ potentiomètre 10 kΩ" as io
+}
+
+spa --> rest : HTTP/JSON\n(multipart pour l'upload)
+spa <--> wsapp : WebSocket JSON
+server ..> dist : sert
+server --> data : lecture / écriture
+fwd <--> wsdev : WebSocket\nJSON (contrôle) + binaire (frames RGB888)
+fwr --> wsdev : WebSocket JSON\n(événements d'entrée)
+fwd ..> mdns : découverte
+fwr ..> mdns : découverte
+fwd --> hub : 15 GPIO\n(LCD_CAM i8080 + GDMA)
+hub --> panels : HUB75
+fwr <-- io : GPIO (pull-up)\n+ ADC1
+
+phone -- router : Wi-Fi
+pc -- router : Ethernet / Wi-Fi
+disp -- router : Wi-Fi
+remote -- router : Wi-Fi
+@enduml
