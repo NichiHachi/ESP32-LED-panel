@@ -1,0 +1,195 @@
+/* Tokens issus de la maquette (docs/maquettes/*.svg) */
+:root {
+  --accent: #5b4bdb;
+  --accent-hover: #4c3dc7;
+  --accent-soft: #eceafd;
+  --accent-tint: #f6f5ff;
+  --bg: #f4f5fa;
+  --card: #ffffff;
+  --text: #1d1f2b;
+  --muted: #6b6f80;
+  --line: #e3e5ee;
+  --track: #e0e2ee;
+  --segment-bg: #eceefa;
+  --switch-off: #d4d6e2;
+  --ok: #1f9d55;
+  --ok-soft: #e8f6ee;
+  --off: #b0b3c0;
+  --off-soft: #eef0f4;
+  --danger: #d64545;
+  --matrix-bg: #0d0e13;
+  --badge-dark: #22242e;
+
+  --radius-card: 14px;
+  --radius-control: 9px;
+  --gutter: 24px;
+  --gap: 20px;
+
+  --font: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+
+  color-scheme: light;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  min-height: 100vh;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* --- Cartes --------------------------------------------------------------- */
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  padding: 22px;
+  min-width: 0;
+}
+
+.card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.card-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.card-meta {
+  color: var(--muted);
+  font-size: 12px;
+  text-align: right;
+}
+
+/* --- Boutons -------------------------------------------------------------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 42px;
+  padding: 0 18px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--accent);
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  transition:
+    background-color 0.15s,
+    color 0.15s,
+    opacity 0.15s;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: #fff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.btn-outline {
+  background: var(--card);
+  color: var(--accent);
+}
+
+.btn-outline:hover:not(:disabled) {
+  background: var(--accent-tint);
+}
+
+.btn-outline.is-active {
+  background: var(--accent);
+  color: #fff;
+}
+
+.btn:disabled {
+  opacity: 0.45;
+}
+
+.link-btn {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.link-btn:disabled {
+  opacity: 0.45;
+}
+
+/* --- Champs --------------------------------------------------------------- */
+.field-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.field-label {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.field-hint {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.field-value {
+  color: var(--muted);
+  font-size: 13px;
+}
