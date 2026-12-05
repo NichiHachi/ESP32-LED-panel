@@ -20,7 +20,9 @@ function tone(entry: JournalEntry) {
     <ol v-else class="entries">
       <li v-for="(entry, i) in entries" :key="`${entry.at}-${i}`" class="entry" data-testid="journal-entry">
         <time class="time" :datetime="entry.at">{{ formatClock(entry.at) }}</time>
-        <span class="source" :class="tone(entry)">{{ SOURCE_LABELS[entry.source] }}</span>
+        <span class="source" :class="tone(entry)" :title="entry.user ? `App web — ${entry.user}` : undefined">{{
+          entry.user ?? SOURCE_LABELS[entry.source]
+        }}</span>
         <span class="message">{{ entry.message }}</span>
       </li>
     </ol>

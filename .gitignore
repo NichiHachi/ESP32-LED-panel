@@ -2,3 +2,6 @@
 /unziped/
 /.xmake/
 /back/target/
+/back/data/
+
+/front/tests/*

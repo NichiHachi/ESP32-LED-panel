@@ -1,17 +1,18 @@
 import { defineStore } from 'pinia'
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { api, appSocketUrl } from '@/api/client'
-import type {
-  AppEvent,
-  ColorMode,
-  DisplayCommand,
-  DisplayState,
-  FitMode,
-  JournalEntry,
-  Media,
-  Preview,
-  RemoteState,
-  RenderOptions,
+import {
+  MAX_HW_BRIGHTNESS,
+  type AppEvent,
+  type ColorMode,
+  type DisplayCommand,
+  type DisplayState,
+  type FitMode,
+  type JournalEntry,
+  type Media,
+  type PlaybackClock,
+  type RemoteState,
+  type RenderOptions,
 } from '@/types'
 
 export const DEFAULT_OPTIONS: RenderOptions = {
@@ -37,7 +38,7 @@ export const FIT_MODES: { value: FitMode; label: string }[] = [
   { value: 'STRETCH', label: 'Stretch' },
 ]
 
-const JOURNAL_LIMIT = 50
+const JOURNAL_LIMIT = 200
 const RECONNECT_MS = 2000
 
 function debounce<A extends unknown[]>(fn: (...args: A) => void, ms: number) {
@@ -52,8 +53,8 @@ export const useAppStore = defineStore('app', () => {
   const display = ref<DisplayState | null>(null)
   const remote = ref<RemoteState | null>(null)
   const media = ref<Media[]>([])
+  /** Journal, du plus récent au plus ancien (rejoué par /ws/app à la connexion). */
   const journal = ref<JournalEntry[]>([])
-  const preview = ref<Preview | null>(null)
 
   const serverReachable = ref(true)
   const loaded = ref(false)
@@ -62,15 +63,63 @@ export const useAppStore = defineStore('app', () => {
 
   let socket: WebSocket | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+  /** Faux après déconnexion de l'utilisateur : plus de reconnexion du WebSocket. */
+  let active = false
 
   // --- dérivés -------------------------------------------------------------
   const displayOnline = computed(() => !!display.value?.online)
   const remoteOnline = computed(() => !!remote.value?.online)
+  /** Luminosité matérielle ramenée à 0..1. */
+  const brightness = computed(() => (display.value?.hw_brightness ?? MAX_HW_BRIGHTNESS) / MAX_HW_BRIGHTNESS)
   const currentMedia = computed(() => media.value.find((m) => m.id === display.value?.current_media) ?? null)
   const galleryPosition = computed(() => {
     if (!currentMedia.value) return null
     return { index: media.value.indexOf(currentMedia.value) + 1, total: media.value.length }
   })
+  /** Dernière action de la télécommande, avec son horodatage (tiré du journal). */
+  const lastRemoteEvent = computed(() => journal.value.find((e) => e.source === 'remote' && e.action) ?? null)
+
+  /**
+   * Média et réglages **confirmés par le serveur**. L'aperçu se base dessus, pas
+   * sur l'état optimiste local : sinon il serait demandé avant que le serveur
+   * n'ait appliqué le changement (envoi différé), et resterait périmé.
+   */
+  const confirmedRender = ref<{ media: string; options: string } | null>(null)
+
+  /** Aperçu converti par le serveur avec les réglages du panneau (PNG ou GIF). */
+  const previewUrl = computed(() => {
+    const c = confirmedRender.value
+    return c ? api.previewUrl(c.media, c.options) : null
+  })
+
+  /**
+   * Horloge de lecture du panneau en heure locale : l'aperçu affiche ainsi la
+   * même frame que le panneau au même moment.
+   */
+  const playbackClock = ref<PlaybackClock | null>(null)
+
+  function updateClock(d: DisplayState | null) {
+    const playback = d?.playback
+    if (!playback || !d?.server_time) {
+      playbackClock.value = null
+      return
+    }
+    const offset = Date.parse(d.server_time) - Date.now()
+    const epochMs = Date.parse(playback.started_at) - offset
+    const prev = playbackClock.value
+    // Ignore les variations de quelques ms dues à la latence de chaque message.
+    if (prev && prev.pausedAtMs === playback.paused_at_ms && Math.abs(prev.epochMs - epochMs) < 40) return
+    playbackClock.value = { epochMs, pausedAtMs: playback.paused_at_ms }
+  }
+
+  /** État du panneau reçu du serveur (REST ou /ws/app). */
+  function setServerDisplay(d: DisplayState | null) {
+    display.value = d
+    updateClock(d)
+    const next = d?.current_media ? { media: d.current_media, options: JSON.stringify(d.options) } : null
+    const prev = confirmedRender.value
+    if (next?.media !== prev?.media || next?.options !== prev?.options) confirmedRender.value = next
+  }
 
   // --- chargement ----------------------------------------------------------
   function report(e: unknown) {
@@ -79,7 +128,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function refreshDevices() {
     const devices = await api.devices()
-    display.value = devices.display
+    setServerDisplay(devices.display)
     remote.value = devices.remote
   }
 
@@ -87,13 +136,10 @@ export const useAppStore = defineStore('app', () => {
     media.value = await api.media()
   }
 
-  async function refreshJournal() {
-    journal.value = (await api.journal()).slice(0, JOURNAL_LIMIT)
-  }
-
   async function init() {
+    active = true
     try {
-      await Promise.all([refreshDevices(), refreshMedia(), refreshJournal()])
+      await Promise.all([refreshDevices(), refreshMedia()])
       serverReachable.value = true
     } catch {
       serverReachable.value = false
@@ -106,8 +152,11 @@ export const useAppStore = defineStore('app', () => {
   // --- temps réel (/ws/app) -------------------------------------------------
   function connectSocket() {
     clearTimeout(reconnectTimer)
+    if (!active || socket) return
     socket = new WebSocket(appSocketUrl())
     socket.onopen = () => {
+      // Le serveur rejoue tout le journal à chaque connexion.
+      journal.value = []
       if (!serverReachable.value) void init()
     }
     socket.onmessage = (message) => {
@@ -119,50 +168,29 @@ export const useAppStore = defineStore('app', () => {
     }
     socket.onclose = () => {
       socket = null
-      reconnectTimer = setTimeout(connectSocket, RECONNECT_MS)
+      if (active) reconnectTimer = setTimeout(connectSocket, RECONNECT_MS)
     }
   }
 
   function handleEvent(event: AppEvent) {
     switch (event.type) {
-      case 'state':
-        display.value = event.display
-        remote.value = event.remote
+      case 'device_online':
+      case 'device_offline':
+        if (event.kind === 'display') setServerDisplay(event.device)
+        else remote.value = event.device
         serverReachable.value = true
+        break
+      case 'display_state':
+        setServerDisplay(event.display)
         break
       case 'journal':
         journal.value = [event.entry, ...journal.value].slice(0, JOURNAL_LIMIT)
-        break
-      case 'gallery':
-        void refreshMedia().catch(report)
+        if (event.entry.source === 'remote' && event.entry.action && remote.value) {
+          remote.value.last_action = event.entry.action
+        }
         break
     }
   }
-
-  // --- aperçu de la matrice -------------------------------------------------
-  // Le serveur rend le média avec les options du panneau : on recharge quand
-  // le média ou les options de rendu changent.
-  const previewKey = computed(() =>
-    display.value?.current_media ? `${display.value.current_media}|${JSON.stringify(display.value.options)}` : null,
-  )
-  let previewRequest = 0
-  watch(
-    previewKey,
-    async (key) => {
-      const id = ++previewRequest
-      if (!key || !display.value?.current_media) {
-        preview.value = null
-        return
-      }
-      try {
-        const result = await api.preview(display.value.current_media)
-        if (id === previewRequest) preview.value = result
-      } catch {
-        if (id === previewRequest) preview.value = null
-      }
-    },
-    { immediate: true },
-  )
 
   // --- actions ---------------------------------------------------------------
   async function run(task: () => Promise<unknown>) {
@@ -185,8 +213,9 @@ export const useAppStore = defineStore('app', () => {
   const togglePause = () => command(display.value?.paused ? 'resume' : 'pause')
 
   const sendBrightness = debounce((value: number) => void run(() => api.setBrightness(value)), 120)
+  /** value : 0..1 */
   function setBrightness(value: number) {
-    if (display.value) display.value.brightness = value
+    if (display.value) display.value.hw_brightness = Math.round(value * MAX_HW_BRIGHTNESS)
     sendBrightness(value)
   }
 
@@ -221,44 +250,41 @@ export const useAppStore = defineStore('app', () => {
       media.value = media.value.filter((m) => m.id !== id)
     })
 
-  const renameMedia = (id: string, name: string) =>
-    run(async () => {
-      await api.renameMedia(id, name)
-      const item = media.value.find((m) => m.id === id)
-      if (item) item.name = name
-    })
-
-  const renameDevice = (kind: 'display' | 'remote', name: string) =>
-    run(async () => {
-      const device = kind === 'display' ? display.value : remote.value
-      if (!device) return
-      await api.renameDevice(device.id, name)
-      device.name = name
-    })
-
-  const identify = () => run(() => api.identify())
-  const restart = () => run(() => api.restart())
-
-  const setRemoteTestMode = (enabled: boolean) =>
-    run(async () => {
-      await api.setRemoteTestMode(enabled)
-      if (remote.value) remote.value.test_mode = enabled
-    })
+  /** Déconnexion : coupe le temps réel et oublie les données. */
+  function reset() {
+    active = false
+    clearTimeout(reconnectTimer)
+    const s = socket
+    socket = null
+    s?.close()
+    display.value = null
+    remote.value = null
+    media.value = []
+    journal.value = []
+    confirmedRender.value = null
+    playbackClock.value = null
+    loaded.value = false
+    error.value = null
+  }
 
   return {
+    reset,
     display,
     remote,
     media,
     journal,
-    preview,
     serverReachable,
     loaded,
     error,
     uploading,
     displayOnline,
     remoteOnline,
+    brightness,
     currentMedia,
     galleryPosition,
+    lastRemoteEvent,
+    previewUrl,
+    playbackClock,
     init,
     play,
     command,
@@ -268,10 +294,5 @@ export const useAppStore = defineStore('app', () => {
     resetOptions,
     upload,
     deleteMedia,
-    renameMedia,
-    renameDevice,
-    identify,
-    restart,
-    setRemoteTestMode,
   }
 })

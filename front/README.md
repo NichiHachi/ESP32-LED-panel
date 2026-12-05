@@ -26,33 +26,20 @@ Les tests utilisent le **Chrome installé** (`channel: 'chrome'`) : aucun naviga
 |---|---|
 | `css.spec.ts` | Sur chaque page et chaque taille d'écran : pas de défilement horizontal, aucun texte hors de sa carte, aucun chevauchement de textes ou de contrôles, aucun texte coupé ([tests/e2e/layout.ts](tests/e2e/layout.ts)). Couleurs, rayons et police de la maquette. Proportions de la grille desktop (860/532, marges 24 px, espacement 20 px), ratio 2:1 de la matrice, passage en une colonne sur mobile. |
 | `dashboard.spec.ts` | Affichage de l'état, commandes ◀ ▶ ⏸, réglages, luminosité, réinitialisation, lecture d'une vignette, import, mises à jour temps réel, panneau hors ligne. |
-| `objects.spec.ts` | Fiches des objets, journal, action de la télécommande reçue en direct, Identifier / Renommer / Redémarrer / Tester. |
-| `gallery.spec.ts` | Tri, renommage, suppression, navigation, serveur injoignable. |
+| `objects.spec.ts` | Fiches des objets, journal rejoué, action de la télécommande reçue en direct, déconnexion et reconnexion. |
+| `gallery.spec.ts` | Tri, suppression, navigation, serveur injoignable. |
 | `visual.spec.ts` | Captures de référence pleine page (desktop + mobile). |
 
 Les captures de référence dépendent de l'OS (suffixe `-win32`) : il faut les régénérer sur une autre plateforme.
 
-## API attendue du back
+## API du back
 
-Le front suit la conception ([docs/conception.md](../docs/conception.md) §4.5). Les routes marquées ➕ sont utilisées par l'interface mais ne figurent pas encore dans ce document.
+Le front suit strictement la conception ([docs/conception.md](../docs/conception.md) §4.5). Le détail des routes et des messages se trouve dans [back/README.md](../back/README.md) :
 
-| Méthode | Route | Corps / réponse |
-|---|---|---|
-| `GET` | `/api/devices` | `{ display: DisplayState \| null, remote: RemoteState \| null }` |
-| `PATCH` ➕ | `/api/devices/{id}` | `{ name }` |
-| `PUT` | `/api/display/options` | `RenderOptions` |
-| `PUT` | `/api/display/brightness` | `{ value: 0..1 }` |
-| `POST` | `/api/display/play` | `{ media_id }` |
-| `POST` | `/api/display/command` | `{ action: prev \| next \| pause \| resume \| … }` |
-| `POST` ➕ | `/api/display/identify` | — |
-| `POST` ➕ | `/api/display/restart` | — |
-| `PUT` ➕ | `/api/remote/test-mode` | `{ enabled }` |
-| `GET` / `POST` | `/api/media` | `Media[]` / multipart, champ `image` (plusieurs fichiers possibles) |
-| `PATCH` ➕ / `DELETE` | `/api/media/{id}` | `{ name }` / — |
-| `GET` | `/api/media/{id}/thumbnail` | image |
-| `GET` | `/api/media/{id}/preview` | JSON `{ width, height, frames: [{ png_base64, delay_ms }] }`, rendu avec les options du panneau |
-| `GET` ➕ | `/api/journal` | `JournalEntry[]`, du plus récent au plus ancien |
-| `WS` | `/ws/app` | `{type:"state", display, remote}` · `{type:"journal", entry}` · `{type:"gallery"}` |
+- REST : `/api/devices`, `/api/display/{options,brightness,play,command}`, `/api/media` (+ `/{id}`, `/thumbnail`, `/preview`) ;
+- `/ws/app` : rejoue le journal à la connexion, puis pousse `device_online`, `device_offline`, `display_state` et `journal` ;
+- l'aperçu de la matrice est le PNG ou GIF de `/preview`. Les GIF sont décodés image par image avec `ImageDecoder` (WebCodecs) quand le navigateur le permet ;
+- la luminosité est la valeur matérielle `hw_brightness` (0..63), affichée en %.
 
 Les types exacts sont dans [src/types.ts](src/types.ts).
 

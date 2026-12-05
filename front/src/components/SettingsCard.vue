@@ -34,7 +34,7 @@ const background = computed({
 })
 
 const brightness = computed({
-  get: () => Math.round((store.display?.brightness ?? 1) * 100),
+  get: () => Math.round(store.brightness * 100),
   set: (percent: number) => store.setBrightness(percent / 100),
 })
 

@@ -1,25 +1,41 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { computed, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import AppHeader from '@/components/AppHeader.vue'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 
 const store = useAppStore()
-onMounted(() => store.init())
+const auth = useAuthStore()
+const route = useRoute()
+
+/** L'écran de login s'affiche seul, sans en-tête ni bandeaux. */
+const isPublic = computed(() => route.meta.public === true)
+
+// Les données et le temps réel ne se chargent qu'une fois connecté.
+watch(
+  () => auth.user?.username,
+  (username) => (username ? void store.init() : store.reset()),
+  { immediate: true },
+)
 </script>
 
 <template>
-  <AppHeader />
-  <div v-if="store.loaded && !store.serverReachable" class="banner banner-error" role="alert" data-testid="server-banner">
-    Impossible de joindre le serveur. Vérifiez que <code>esp-led-manager</code> tourne sur le PC (port 18080). Nouvelle
-    tentative automatique…
-  </div>
-  <div v-else-if="store.error" class="banner banner-error" role="alert" data-testid="error-banner">
-    {{ store.error }}
-    <button type="button" class="banner-close" aria-label="Fermer" @click="store.error = null">×</button>
-  </div>
-  <main class="page">
-    <RouterView />
-  </main>
+  <RouterView v-if="isPublic" />
+  <template v-else-if="auth.user">
+    <AppHeader />
+    <div v-if="store.loaded && !store.serverReachable" class="banner banner-error" role="alert" data-testid="server-banner">
+      Impossible de joindre le serveur. Vérifiez que <code>esp-led-manager</code> tourne sur le PC (port 18080).
+      Nouvelle tentative automatique…
+    </div>
+    <div v-else-if="store.error" class="banner banner-error" role="alert" data-testid="error-banner">
+      {{ store.error }}
+      <button type="button" class="banner-close" aria-label="Fermer" @click="store.error = null">×</button>
+    </div>
+    <main class="page">
+      <RouterView />
+    </main>
+  </template>
 </template>
 
 <style scoped>

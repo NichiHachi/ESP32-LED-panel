@@ -1,7 +1,7 @@
 import { test, expect, mockBackend } from './fixtures'
 
 test.describe('Page Galerie', () => {
-  test('liste, tri, renommage et suppression', async ({ page }) => {
+  test('liste, tri et suppression', async ({ page }) => {
     const backend = await mockBackend(page)
     await page.goto('/galerie')
 
@@ -15,11 +15,6 @@ test.describe('Page Galerie', () => {
 
     await page.getByTestId('gallery-sort').selectOption('recent')
     await expect(tiles.first()).toContainText('vague.gif')
-
-    page.once('dialog', (d) => d.accept('vagues.gif'))
-    await tiles.first().getByTestId('btn-rename-media').click()
-    expect((await backend.waitForRequest('PATCH', '/media/m12')).body).toEqual({ name: 'vagues.gif' })
-    await expect(tiles.first()).toContainText('vagues.gif')
 
     page.once('dialog', (d) => d.accept())
     await tiles.first().getByTestId('btn-delete-media').click()
@@ -40,12 +35,10 @@ test.describe('Page Galerie', () => {
 })
 
 test.describe('Serveur injoignable', () => {
-  test('bandeau d’erreur et objets hors ligne', async ({ page }) => {
+  test('écran de connexion avec bandeau d’erreur', async ({ page }) => {
     await mockBackend(page, { offline: true })
     await page.goto('/')
-    await expect(page.getByTestId('server-banner')).toBeVisible()
-    await expect(page.getByTestId('pill-display')).toHaveAttribute('data-online', 'false')
-    await expect(page.getByTestId('pill-remote')).toHaveAttribute('data-online', 'false')
-    await expect(page.getByTestId('btn-next')).toBeDisabled()
+    await expect(page).toHaveURL(/\/connexion$/)
+    await expect(page.getByTestId('server-banner')).toContainText('Impossible de joindre le serveur')
   })
 })

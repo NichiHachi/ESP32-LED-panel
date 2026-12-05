@@ -8,11 +8,19 @@ const store = useAppStore()
 const input = ref<HTMLInputElement>()
 const dragging = ref(false)
 
+/** Même limite que le serveur (back/src/gallery.rs). */
+const MAX_FILE_SIZE = 50 * 1024 * 1024
 const ACCEPT = 'image/png,image/jpeg,image/gif,image/webp,application/zip,.zip'
 
 function send(list: FileList | null | undefined) {
   if (!list?.length) return
-  void store.upload(Array.from(list))
+  const files = Array.from(list)
+  const tooBig = files.filter((f) => f.size > MAX_FILE_SIZE)
+  if (tooBig.length) {
+    store.error = `Fichier trop volumineux (50 Mo max) : ${tooBig.map((f) => f.name).join(', ')}`
+    return
+  }
+  void store.upload(files)
 }
 
 function onChange(event: Event) {
@@ -42,7 +50,7 @@ function onDrop(event: DragEvent) {
   >
     <span class="plus" aria-hidden="true">+</span>
     <span class="title">{{ store.uploading ? 'Import…' : 'Importer' }}</span>
-    <span class="hint">{{ props.wide ? 'PNG · JPEG · GIF · WebP · ZIP — 10 Mo max' : 'ou glisser-déposer' }}</span>
+    <span class="hint">{{ props.wide ? 'PNG · JPEG · GIF · WebP · ZIP — 50 Mo max' : 'ou glisser-déposer' }}</span>
     <input
       ref="input"
       class="visually-hidden"

@@ -1,203 +1,90 @@
-#include <Arduino.h>
-#include <WiFi.h>
-#include <ArduinoWebsockets.h>
-#include <Sum2033Display.h>
-
-#include <string.h>
-
-#include "secrets.h"
-
-using namespace websockets;
-
-// Two 32x32 P6 RGB modules (1/4 scan) chained horizontally: 64x32 canvas.
-// Frames received over WebSocket are shown on the chain.
+// Firmware du panneau LED (docs/conception.md §4.2) : socle DeviceCore + rôle
+// d'afficheur, découpé en tâches FreeRTOS.
 //
-// Paramètres adaptés pour SUM2030GAS2 :
-// - scanField = 15 (correction du décalage de balayage)
-// - d = -1, e = -1 (pas de broches D et E pour du 32x32 four-scan)
-// - gclkMultiplier = 8 (limite matérielle du SUM2030)
+// Démarrage (setup) : dalle → Wi-Fi (portail captif "LEDPanel-XXXX" si besoin)
+// → découverte du serveur (mDNS, sinon IP de secours). Puis trois tâches :
+//
+//   tâche      cœur  priorité  rôle
+//   net         0      3       WebSocket /ws/device : réception des frames et
+//                              commandes, envoi des ACK (seule à toucher au client)
+//   display     1      2       actionneur : affichage des frames, luminosité,
+//                              écran d'attente (seule à piloter la dalle)
+//   boot_btn    1      1       capteur : bouton BOOT maintenu 5 s → oublie le
+//                              Wi-Fi et rouvre le portail
+//
+// Communication : files FreeRTOS (frames, commandes, ACK) et pool de tampons
+// (voir DisplayRole).
 
-static const char* kServerHost = "192.168.1.97";
-static const uint16_t kServerPort = 18080;
-static const char* kServerPath = "/esp/ws";
+#include <Arduino.h>
+#include <DeviceCore.h>
 
-// Geometry of one physical panel and of the chain.
-static constexpr uint16_t kPanelW = 32;
-static constexpr uint16_t kPanelH = 32;
-static constexpr uint8_t kPanelCount = 2;
+#include "display/DisplayRole.h"
+#include "display/PanelProfile.h"
 
-static Sum2033Config panelConfig()
-{
-  Sum2033Config cfg;
-  cfg.pins.r1 = 18;
-  cfg.pins.g1 = 8;
-  cfg.pins.b1 = 17;
-  cfg.pins.r2 = 16;
-  cfg.pins.g2 = 1;
-  cfg.pins.b2 = 15;
+#ifndef LEDPANEL_FIRMWARE_VERSION
+#define LEDPANEL_FIRMWARE_VERSION "2.0.0"
+#endif
+// IP de secours proposée dans le portail (modifiable sans reflasher).
+#ifndef LEDPANEL_DEFAULT_SERVER
+#define LEDPANEL_DEFAULT_SERVER ""
+#endif
 
-  cfg.pins.a = 7;
-  cfg.pins.b = 48;
-  cfg.pins.c = 6;
-  cfg.pins.d = -1; // Désactivé pour le four-scan 32x32
-  cfg.pins.e = -1; // Désactivé pour le four-scan 32x32
+static const uint8_t kBootButton = 0;
+static const uint32_t kResetHoldMs = 5000;
 
-  cfg.pins.clk = 5;
-  cfg.pins.lat = 21;
-  cfg.pins.oe  = 4; /* also GCLK */
+static DisplayRole display(sum2030TwoByThirtyTwo());
+static devicecore::Provisioning provisioning;
+static devicecore::Discovery discovery;
+static devicecore::ServerLink serverLink;
+static String deviceId;
 
-  cfg.brightness = 48;      // 0-63 (6 bits)
-  cfg.colorBits = 10;       // 10 bits (recommandé pour la stabilité)
-  cfg.gclkMultiplier = 8;   // Le SUM2030 ne supporte que x8 (datasheet)
-
-  cfg.clockHz = 4000000;    // Fréquence d'horloge stable (4 MHz)
-  cfg.scanField = 15;       // Valeur correcte trouvée pour le SUM2030
-  return cfg;
+// Tâche réseau : WebSocket, ACK de la tâche d'affichage, état de connexion.
+static void netTask(void*) {
+  while (true) {
+    serverLink.loop();
+    display.flushAcks();
+    display.setConnected(serverLink.connected());
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
 }
 
-// 64x32 canvas: two 32x32 four-scan panels chained horizontally.
-static Sum2033Display display(kPanelW * kPanelCount, kPanelH, /*fourScan=*/true,
-                              /*chainLength=*/kPanelCount);
-static WebsocketsClient webSocket;
-
-// Copy an RGB888 frame into the display canvas. The WebSocket protocol keeps
-// the server's 8-bit R, G and B values; RGB565 is only used by Adafruit_GFX's
-// drawing API, not by received frames.
-static bool showFrame(const uint8_t* payload, size_t length) {
-  uint8_t* fb = display.buffer();
-  if (!fb) return false;
-
-  const size_t panelBytes = size_t(kPanelW) * kPanelH * 3;
-  const size_t canvasBytes = size_t(display.width()) * display.height() * 3;
-
-  if (length >= canvasBytes) {
-    memcpy(fb, payload, canvasBytes);
-  } else if (length >= panelBytes) {
-    for (uint8_t p = 0; p < kPanelCount; ++p) {
-      for (uint16_t y = 0; y < kPanelH; ++y) {
-        const uint8_t* src = payload + size_t(y) * kPanelW * 3;
-        uint8_t* dst = fb + (size_t(y) * display.width() + size_t(p) * kPanelW) * 3;
-        memcpy(dst, src, size_t(kPanelW) * 3);
+// Tâche capteur : bouton BOOT (scruté toutes les 50 ms).
+static void bootButtonTask(void*) {
+  TickType_t pressedSince = 0;
+  while (true) {
+    if (digitalRead(kBootButton) == LOW) {
+      if (pressedSince == 0) pressedSince = xTaskGetTickCount();
+      if (xTaskGetTickCount() - pressedSince > pdMS_TO_TICKS(kResetHoldMs)) {
+        Serial.println("Bouton BOOT maintenu : réinitialisation du Wi-Fi");
+        provisioning.reset();  // redémarre la carte
       }
+    } else {
+      pressedSince = 0;
     }
-  } else {
-    return false;
-  }
-
-  display.flip();
-  return true;
-}
-
-static void onMessageCallback(WebsocketsMessage message) {
-  if (!message.isBinary()) {
-    Serial.printf("WS text: %s\n", message.data().c_str());
-    return;
-  }
-
-  const uint8_t* payload = reinterpret_cast<const uint8_t*>(message.c_str());
-  const size_t length = message.length();
-  Serial.printf("WS frame: %u bytes\n", unsigned(length));
-
-  if (showFrame(payload, length)) {
-    webSocket.send("ACK");
-  } else {
-    Serial.printf("WS frame too small (need >= %u bytes)\n",
-                  unsigned(size_t(kPanelW) * kPanelH * 3));
+    vTaskDelay(pdMS_TO_TICKS(50));
   }
 }
 
-static void onEventsCallback(WebsocketsEvent event, String data) {
-  (void)data;
-  switch (event) {
-    case WebsocketsEvent::ConnectionOpened:
-      Serial.println("WS connected");
-      break;
-    case WebsocketsEvent::ConnectionClosed:
-      Serial.println("WS closed");
-      break;
-    case WebsocketsEvent::GotPing:
-      Serial.println("WS ping");
-      break;
-    case WebsocketsEvent::GotPong:
-      Serial.println("WS pong");
-      break;
-  }
-}
-
-static uint32_t lastReconnectAttempt = 0;
-
-static bool connectWebSocket() {
-  Serial.printf("WS connecting to ws://%s:%u%s\n", kServerHost, kServerPort, kServerPath);
-  if (!webSocket.connect(kServerHost, kServerPort, kServerPath)) {
-    Serial.println("WS connect failed");
-    return false;
-  }
-  return true;
-}
-
-void setup()
-{
+void setup() {
   Serial.begin(115200);
   delay(200);
+  pinMode(kBootButton, INPUT_PULLUP);
 
-  if (!display.begin(panelConfig())) {
-    while (true) {
-      Serial.println("SUM2033 init failed (bad config or not enough internal RAM)");
-      delay(1000);
-    }
-  }
+  deviceId = devicecore::deviceId("panel");
+  Serial.printf("\n%s — firmware %s\n", deviceId.c_str(), LEDPANEL_FIRMWARE_VERSION);
 
-  display.fillScreen(0);
-  display.flip();
+  display.begin();
+  provisioning.begin(LEDPANEL_DEFAULT_SERVER);
+  discovery.begin(deviceId, provisioning.fallbackServer());
+  display.attach(serverLink, discovery, deviceId, LEDPANEL_FIRMWARE_VERSION);
 
-  Sum2033& panel = display.panel();
-  Serial.printf("SUM2033: %dx%d canvas, CLK %u Hz, refresh %.1f Hz, DMA memory %u bytes\n",
-                display.width(), display.height(), unsigned(panel.clockHz()),
-                panel.refreshRate(), unsigned(panel.memoryUsage()));
-
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.printf("WiFi connecting to %s", WIFI_SSID);
-  const uint32_t wifiStart = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 30000) {
-    delay(500);
-    Serial.print('.');
-  }
-  Serial.println();
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("WiFi connected, IP: ");
-    Serial.println(WiFi.localIP());
-  } else {
-    Serial.println("WiFi not connected yet, will keep retrying in loop");
-  }
-
-  webSocket.onMessage(onMessageCallback);
-  webSocket.onEvent(onEventsCallback);
-
-  for (uint8_t attempt = 0; attempt < 5; ++attempt) {
-    if (connectWebSocket()) break;
-    delay(2000);
-  }
-  lastReconnectAttempt = millis();
+  display.startTask(2, 1);
+  xTaskCreatePinnedToCore(netTask, "net", 8192, nullptr, 3, nullptr, 0);
+  xTaskCreatePinnedToCore(bootButtonTask, "boot_btn", 2048, nullptr, 1, nullptr, 1);
+  Serial.println("Tâches FreeRTOS démarrées : net (cœur 0), display et boot_btn (cœur 1)");
 }
 
-void loop()
-{
-  if (WiFi.status() != WL_CONNECTED) {
-    delay(100);
-    return;
-  }
-
-  if (webSocket.available()) {
-    webSocket.poll();
-    lastReconnectAttempt = millis();
-    return;
-  }
-
-  if (millis() - lastReconnectAttempt > 5000) {
-    lastReconnectAttempt = millis();
-    connectWebSocket();
-  }
-  delay(10);
+// Tout se passe dans les tâches : la tâche Arduino "loop" n'a plus d'utilité.
+void loop() {
+  vTaskDelete(nullptr);
 }

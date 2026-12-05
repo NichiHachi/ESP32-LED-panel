@@ -1,5 +1,5 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
-import type { JournalSource, Media, RemoteAction, Rgb } from './types'
+import type { EventSource, Media, RemoteAction, Rgb } from './types'
 
 /** Horloge réactive, rafraîchie à intervalle régulier. */
 export function useNow(intervalMs = 1000) {
@@ -19,6 +19,13 @@ export function formatDuration(fromIso: string | null, now: number): string {
   const m = minutes % 60
   if (h === 0) return `${m} min`
   return `${h} h ${m} min`
+}
+
+/** En ligne : durée depuis la connexion. Hors ligne : date de dernière activité. */
+export function formatLastSeen(iso: string | null, online: boolean, now: number): string {
+  if (!iso) return '—'
+  if (online) return formatDuration(iso, now)
+  return new Date(iso).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })
 }
 
 export function formatAgo(iso: string | null, now: number): string {
@@ -48,7 +55,7 @@ export const ACTION_LABELS: Record<RemoteAction, string> = {
   cycle_fit_mode: 'Fit',
 }
 
-export const SOURCE_LABELS: Record<JournalSource, string> = {
+export const SOURCE_LABELS: Record<EventSource, string> = {
   remote: 'Télécommande',
   app: 'App web',
   display: 'Panneau LED',

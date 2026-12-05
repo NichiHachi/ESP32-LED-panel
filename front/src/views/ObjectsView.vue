@@ -4,7 +4,7 @@ import ActivityLog from '@/components/ActivityLog.vue'
 import DeviceCard from '@/components/DeviceCard.vue'
 import RemoteCommands from '@/components/RemoteCommands.vue'
 import { useAppStore } from '@/stores/app'
-import { ACTION_LABELS, formatAgo, formatDuration, useNow } from '@/format'
+import { ACTION_LABELS, formatAgo, formatLastSeen, useNow } from '@/format'
 
 const store = useAppStore()
 const now = useNow(1000)
@@ -14,20 +14,20 @@ const dash = '—'
 const displayRows = computed(() => {
   const d = store.display
   if (!d) return []
+  const { width, height, chain_length, driver, max_fps } = d.caps
   return [
     { label: 'Identifiant', value: d.id },
-    { label: 'Adresse IP', value: d.ip ?? dash },
-    { label: 'Firmware', value: `display ${d.firmware} (${d.profile})` },
+    { label: 'Firmware', value: `display ${d.firmware}` },
     {
       label: 'Matrice',
       value:
-        d.caps.chain_length > 1
-          ? `${d.caps.width} × ${d.caps.height} (${d.caps.chain_length} dalles ${d.caps.width / d.caps.chain_length}×${d.caps.height} chaînées)`
-          : `${d.caps.width} × ${d.caps.height}`,
+        chain_length > 1
+          ? `${width} × ${height} (${chain_length} dalles ${width / chain_length}×${height} chaînées)`
+          : `${width} × ${height}`,
     },
-    { label: 'Driver / rafraîchissement', value: `${d.caps.driver} · ${d.caps.max_fps} Hz` },
-    { label: 'Wi-Fi', value: d.rssi != null && d.online ? `${d.rssi} dBm` : dash },
-    { label: 'Connecté depuis', value: d.online ? formatDuration(d.connected_since, now.value) : dash },
+    { label: 'Driver / rafraîchissement', value: `${driver} · ${max_fps} Hz` },
+    { label: 'Luminosité matérielle', value: `${d.hw_brightness} / 63` },
+    { label: d.online ? 'Connecté depuis' : 'Vu pour la dernière fois', value: formatLastSeen(d.last_seen, d.online, now.value) },
     { label: 'Média affiché', value: store.currentMedia?.name ?? dash },
   ]
 })
@@ -37,27 +37,19 @@ const remoteRows = computed(() => {
   if (!r) return []
   return [
     { label: 'Identifiant', value: r.id },
-    { label: 'Adresse IP', value: r.ip ?? dash },
     { label: 'Firmware', value: `remote ${r.firmware}` },
     { label: 'Pilote', value: store.display?.name ?? dash },
+    { label: r.online ? 'Connectée depuis' : 'Vue pour la dernière fois', value: formatLastSeen(r.last_seen, r.online, now.value) },
   ]
 })
 
 const lastAction = computed(() => {
-  const r = store.remote
-  if (!r?.last_action) return null
-  return `Dernière action : « ${ACTION_LABELS[r.last_action]} » ${formatAgo(r.last_action_at, now.value)}`
+  const action = store.remote?.last_action
+  if (!action) return null
+  const at = store.lastRemoteEvent?.action === action ? store.lastRemoteEvent.at : null
+  const ago = at ? ` ${formatAgo(at, now.value)}` : ''
+  return `Dernière action : « ${ACTION_LABELS[action]} »${ago}`
 })
-
-function rename(kind: 'display' | 'remote') {
-  const current = kind === 'display' ? store.display?.name : store.remote?.name
-  const name = window.prompt('Nouveau nom', current ?? '')?.trim()
-  if (name && name !== current) void store.renameDevice(kind, name)
-}
-
-function restart() {
-  if (window.confirm('Redémarrer le panneau ? L’affichage sera coupé quelques secondes.')) void store.restart()
-}
 </script>
 
 <template>
@@ -69,31 +61,7 @@ function restart() {
       subtitle="Afficheur · ESP32-S3-DevKitC-1"
       :online="store.displayOnline"
       :rows="displayRows"
-    >
-      <template #actions>
-        <button
-          type="button"
-          class="btn btn-primary"
-          :disabled="!store.displayOnline"
-          data-testid="btn-identify"
-          @click="store.identify()"
-        >
-          ✦&nbsp; Identifier
-        </button>
-        <button type="button" class="btn btn-outline btn-wide" data-testid="btn-rename-display" @click="rename('display')">
-          Renommer
-        </button>
-        <button
-          type="button"
-          class="btn btn-outline btn-wider"
-          :disabled="!store.displayOnline"
-          data-testid="btn-restart"
-          @click="restart"
-        >
-          Redémarrer
-        </button>
-      </template>
-    </DeviceCard>
+    />
     <section v-else class="card placeholder" data-testid="device-display-missing">
       <h2 class="card-title">Panneau LED</h2>
       <p>Le panneau ne s'est encore jamais connecté au serveur.</p>
@@ -109,22 +77,9 @@ function restart() {
     >
       <div class="remote-extra">
         <h3 class="subhead">Commandes</h3>
-        <RemoteCommands :last-action="store.remote.last_action" :brightness="store.display?.brightness ?? 0" />
+        <RemoteCommands :last-action="store.remote.last_action" :brightness="store.brightness" />
         <p class="last-action" data-testid="last-action">{{ lastAction ?? 'Aucune action reçue' }}</p>
       </div>
-      <template #actions>
-        <button
-          type="button"
-          class="btn btn-outline btn-test"
-          :class="{ 'is-active': store.remote.test_mode }"
-          :aria-pressed="store.remote.test_mode"
-          :disabled="!store.remoteOnline"
-          data-testid="btn-test-mode"
-          @click="store.setRemoteTestMode(!store.remote.test_mode)"
-        >
-          {{ store.remote.test_mode ? 'Arrêter le test' : 'Tester les boutons' }}
-        </button>
-      </template>
     </DeviceCard>
     <section v-else class="card placeholder" data-testid="device-remote-missing">
       <h2 class="card-title">Télécommande</h2>
@@ -144,22 +99,6 @@ function restart() {
 
 .span-all {
   grid-column: 1 / -1;
-}
-
-.btn-primary {
-  width: 150px;
-}
-
-.btn-wide {
-  width: 130px;
-}
-
-.btn-wider {
-  width: 170px;
-}
-
-.btn-test {
-  width: 170px;
 }
 
 .remote-extra {
@@ -192,13 +131,6 @@ function restart() {
 @media (max-width: 640px) {
   .objects {
     gap: 16px;
-  }
-
-  .btn-primary,
-  .btn-wide,
-  .btn-wider,
-  .btn-test {
-    width: auto;
   }
 }
 </style>

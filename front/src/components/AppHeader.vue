@@ -1,15 +1,27 @@
 <script setup lang="ts">
+import { useRouter } from 'vue-router'
 import LogoMark from './LogoMark.vue'
 import StatusPill from './StatusPill.vue'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 
 const store = useAppStore()
+const auth = useAuthStore()
+const router = useRouter()
 
+// `short` : libellé affiché sur mobile, où les 4 onglets doivent tenir sur une ligne.
 const tabs = [
-  { to: '/', label: 'Tableau de bord' },
-  { to: '/galerie', label: 'Galerie' },
-  { to: '/objets', label: 'Objets' },
+  { to: '/', label: 'Tableau de bord', short: 'Accueil' },
+  { to: '/galerie', label: 'Galerie', short: 'Galerie' },
+  { to: '/objets', label: 'Objets', short: 'Objets' },
+  { to: '/utilisateurs', label: 'Utilisateurs', short: 'Comptes' },
 ]
+
+async function logout() {
+  await auth.logout()
+  store.reset()
+  await router.push({ name: 'login' })
+}
 </script>
 
 <template>
@@ -19,8 +31,16 @@ const tabs = [
       <span class="brand-name">LED Panel</span>
     </RouterLink>
     <nav class="tabs" aria-label="Navigation principale">
-      <RouterLink v-for="tab in tabs" :key="tab.to" :to="tab.to" class="tab" exact-active-class="is-active">
-        {{ tab.label }}
+      <RouterLink
+        v-for="tab in tabs"
+        :key="tab.to"
+        :to="tab.to"
+        class="tab"
+        exact-active-class="is-active"
+        :aria-label="tab.label"
+      >
+        <span class="tab-label">{{ tab.label }}</span>
+        <span class="tab-short" aria-hidden="true">{{ tab.short }}</span>
       </RouterLink>
     </nav>
     <div class="status" data-testid="header-status">
@@ -36,6 +56,11 @@ const tabs = [
         short="Télécommande"
         data-testid="pill-remote"
       />
+    </div>
+    <div class="account" data-testid="account">
+      <span class="avatar" aria-hidden="true">{{ auth.user?.username.charAt(0).toUpperCase() }}</span>
+      <span class="username" data-testid="current-user">{{ auth.user?.username }}</span>
+      <button type="button" class="link-btn" data-testid="btn-logout" @click="logout">Déconnexion</button>
     </div>
   </header>
 </template>
@@ -68,7 +93,7 @@ const tabs = [
 .tabs {
   display: flex;
   gap: 8px;
-  margin-left: 152px;
+  margin-left: 48px;
 }
 
 .tab {
@@ -99,13 +124,43 @@ const tabs = [
   margin-left: auto;
 }
 
-@media (max-width: 1100px) {
-  .tabs {
-    margin-left: 24px;
-  }
+.account {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 14px;
+  border-left: 1px solid var(--line);
+  flex: none;
 }
 
-@media (max-width: 860px) {
+.avatar {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.username {
+  font-size: 13px;
+  font-weight: 700;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tab-short {
+  display: none;
+}
+
+/* Sous 1280 px, 4 onglets + état + compte ne tiennent plus sur une ligne :
+   les onglets passent sur une deuxième ligne. */
+@media (max-width: 1280px) {
   .header {
     flex-wrap: wrap;
     height: auto;
@@ -125,6 +180,30 @@ const tabs = [
   .tab {
     flex: 1 0 auto;
     justify-content: center;
+  }
+}
+
+@media (max-width: 640px) {
+  .tab {
+    padding: 0 10px;
+    font-size: 13px;
+  }
+
+  .tab-label {
+    display: none;
+  }
+
+  .tab-short {
+    display: inline;
+  }
+
+  .username {
+    display: none;
+  }
+
+  .account {
+    padding-left: 0;
+    border-left: 0;
   }
 }
 </style>

@@ -25,4 +25,18 @@ test.describe('Régression visuelle', () => {
     await waitForImages(page)
     await expect(page).toHaveScreenshot('galerie.png', { fullPage: true })
   })
+
+  test('connexion', async ({ page }) => {
+    await mockBackend(page, { loggedIn: false })
+    await page.goto('/connexion')
+    await expect(page.getByTestId('login-form')).toBeVisible()
+    await expect(page).toHaveScreenshot('connexion.png', { fullPage: true })
+  })
+
+  test('utilisateurs', async ({ page }) => {
+    await mockBackend(page)
+    await page.goto('/utilisateurs')
+    await expect(page.getByTestId('user-row')).toHaveCount(1)
+    await expect(page).toHaveScreenshot('utilisateurs.png', { fullPage: true })
+  })
 })

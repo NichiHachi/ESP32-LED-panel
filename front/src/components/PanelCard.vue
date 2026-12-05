@@ -23,11 +23,12 @@ const hasMedia = computed(() => store.media.length > 0)
 
     <div class="matrix-area">
       <LedMatrix
-        :preview="store.preview"
+        :src="store.previewUrl"
         :width="caps?.width ?? 64"
         :height="caps?.height ?? 32"
-        :brightness="store.display?.brightness ?? 1"
+        :brightness="store.brightness"
         :paused="store.display?.paused ?? false"
+        :clock="store.playbackClock"
         :online="store.displayOnline"
       />
     </div>

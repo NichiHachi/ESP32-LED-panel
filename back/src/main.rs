@@ -1,17 +1,12 @@
-use esp_led_manager::{config, esp, models, routes};
-use tracing::info;
+use std::{net::SocketAddr, path::PathBuf};
+use tracing::{info, warn};
+
+use esp_led_manager::{discovery, router, state::Shared, with_front};
+
+const PORT: u16 = 18080;
 
 #[tokio::main]
 async fn main() {
-    use axum::{
-        routing::{get, post},
-        Router,
-    };
-    use std::{
-        net::SocketAddr,
-        sync::{Arc, RwLock},
-    };
-
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -19,20 +14,33 @@ async fn main() {
         )
         .init();
 
-    let state = models::SharedContext(Arc::new(RwLock::new(config::load_config("config.json"))));
-    info!("Configuration chargée depuis config.json");
-    let app = Router::new()
-        .route("/", post(routes::process))
-        .route(
-            "/config",
-            get(routes::get_config).post(routes::update_config),
-        )
-        .route("/esp", post(esp::process_for_esp32))
-        .route("/esp/ws", get(esp::ws_handler))
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 18080)))
+    let data_dir = PathBuf::from(std::env::var("LED_DATA_DIR").unwrap_or_else(|_| "data".into()));
+    let app = Shared::new(&data_dir);
+    {
+        let st = app.lock();
+        info!(
+            dossier = %data_dir.display(),
+            medias = st.gallery.items.len(),
+            panneau = st.display.as_ref().map_or("aucun", |d| d.id.as_str()),
+            "Données chargées"
+        );
+    }
+
+    let mut routes = router(app);
+    let front = PathBuf::from(std::env::var("LED_FRONT_DIR").unwrap_or_else(|_| "../front/dist".into()));
+    if front.join("index.html").exists() {
+        info!(dossier = %front.display(), "Appli web servie sur http://<ip-du-pc>:{PORT}");
+        routes = with_front(routes, &front);
+    } else {
+        warn!(dossier = %front.display(), "Appli web non compilée (npm run build dans front/) : seule l'API est servie");
+    }
+
+    // Le démon doit rester vivant pendant toute la durée du serveur.
+    let _mdns = discovery::advertise(PORT);
+
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], PORT)))
         .await
-        .unwrap();
+        .expect("port 18080 déjà utilisé ?");
     info!("Serveur démarré sur {}", listener.local_addr().unwrap());
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(listener, routes).await.unwrap();
 }

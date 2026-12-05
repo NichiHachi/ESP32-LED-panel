@@ -14,11 +14,6 @@ const items = computed(() => {
   return list
 })
 
-function rename(id: string, current: string) {
-  const name = window.prompt('Nouveau nom', current)?.trim()
-  if (name && name !== current) void store.renameMedia(id, name)
-}
-
 function remove(id: string, name: string) {
   if (window.confirm(`Supprimer « ${name} » de la galerie ?`)) void store.deleteMedia(id)
 }
@@ -52,9 +47,6 @@ function remove(id: string, name: string) {
         @select="store.play(item.id)"
       >
         <div class="tile-actions">
-          <button type="button" class="link-btn" data-testid="btn-rename-media" @click="rename(item.id, item.name)">
-            Renommer
-          </button>
           <button type="button" class="link-btn danger" data-testid="btn-delete-media" @click="remove(item.id, item.name)">
             Supprimer
           </button>

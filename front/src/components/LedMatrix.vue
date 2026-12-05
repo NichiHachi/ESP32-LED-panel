@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { Preview } from '@/types'
+import type { PlaybackClock } from '@/types'
 
 const props = defineProps<{
-  preview: Preview | null
+  /** Aperçu converti par le serveur : PNG (image fixe) ou GIF animé. */
+  src: string | null
   /** Taille de la matrice quand aucun aperçu n'est disponible */
   width: number
   height: number
@@ -11,6 +12,8 @@ const props = defineProps<{
   brightness: number
   paused: boolean
   online: boolean
+  /** Horloge du panneau : sans elle (hors ligne), l'aperçu tourne librement. */
+  clock: PlaybackClock | null
 }>()
 
 const wrapper = ref<HTMLDivElement>()
@@ -21,7 +24,20 @@ interface DecodedFrame {
   delay: number
 }
 
+// WebCodecs ImageDecoder (Chrome, Edge, Firefox récents) : pas encore dans lib.dom.
+interface ImageDecoderLike {
+  tracks: { ready: Promise<void>; selectedTrack: { frameCount: number } | null }
+  decode(options: { frameIndex: number }): Promise<{ image: CanvasImageSource & { duration: number | null; close(): void } }>
+  close(): void
+}
+type ImageDecoderCtor = new (init: { data: ReadableStream<Uint8Array> | ArrayBuffer; type: string }) => ImageDecoderLike
+
 let frames: DecodedFrame[] = []
+/** Début de chaque frame dans la boucle (ms) et durée totale. */
+let offsets: number[] = []
+let totalMs = 0
+/** Horloge locale quand le panneau ne publie pas la sienne. */
+let localEpoch = Date.now()
 let cols = props.width
 let rows = props.height
 let frameIndex = 0
@@ -29,27 +45,49 @@ let timer: ReturnType<typeof setTimeout> | undefined
 let observer: ResizeObserver | undefined
 let decodeToken = 0
 
-function decode(base64: string, w: number, h: number): Promise<Uint8ClampedArray> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    img.onload = () => {
-      const off = document.createElement('canvas')
-      off.width = w
-      off.height = h
-      const ctx = off.getContext('2d', { willReadFrequently: true })!
-      ctx.imageSmoothingEnabled = false
-      ctx.drawImage(img, 0, 0, w, h)
-      resolve(ctx.getImageData(0, 0, w, h).data)
-    }
-    img.onerror = () => reject(new Error('Frame illisible'))
-    img.src = `data:image/png;base64,${base64}`
-  })
+function pixelsOf(source: CanvasImageSource, w: number, h: number): Uint8ClampedArray {
+  const off = document.createElement('canvas')
+  off.width = w
+  off.height = h
+  const ctx = off.getContext('2d', { willReadFrequently: true })!
+  ctx.imageSmoothingEnabled = false
+  ctx.drawImage(source, 0, 0, w, h)
+  return ctx.getImageData(0, 0, w, h).data
 }
 
-async function loadPreview(preview: Preview | null) {
+async function decodeAnimated(blob: Blob, Decoder: ImageDecoderCtor) {
+  const decoder = new Decoder({ data: await blob.arrayBuffer(), type: blob.type })
+  try {
+    await decoder.tracks.ready
+    const count = decoder.tracks.selectedTrack?.frameCount ?? 1
+    const result: DecodedFrame[] = []
+    let size = { w: 0, h: 0 }
+    for (let i = 0; i < count; i++) {
+      const { image } = await decoder.decode({ frameIndex: i })
+      const vf = image as unknown as { displayWidth: number; displayHeight: number }
+      size = { w: vf.displayWidth, h: vf.displayHeight }
+      result.push({ pixels: pixelsOf(image, size.w, size.h), delay: Math.max((image.duration ?? 100_000) / 1000, 20) })
+      image.close()
+    }
+    return { frames: result, ...size }
+  } finally {
+    decoder.close()
+  }
+}
+
+async function decodeStill(blob: Blob) {
+  const bitmap = await createImageBitmap(blob)
+  try {
+    return { frames: [{ pixels: pixelsOf(bitmap, bitmap.width, bitmap.height), delay: 0 }], w: bitmap.width, h: bitmap.height }
+  } finally {
+    bitmap.close()
+  }
+}
+
+async function loadPreview(src: string | null) {
   const token = ++decodeToken
   clearTimeout(timer)
-  if (!preview || preview.frames.length === 0) {
+  if (!src) {
     frames = []
     cols = props.width
     rows = props.height
@@ -57,32 +95,65 @@ async function loadPreview(preview: Preview | null) {
     return
   }
   try {
-    const decoded = await Promise.all(
-      preview.frames.map(async (f) => ({
-        pixels: await decode(f.png_base64, preview.width, preview.height),
-        delay: Math.max(f.delay_ms, 20),
-      })),
-    )
+    const response = await fetch(src)
+    if (!response.ok) throw new Error(`aperçu ${response.status}`)
+    const blob = await response.blob()
+    const Decoder = (window as unknown as { ImageDecoder?: ImageDecoderCtor }).ImageDecoder
+    const decoded = blob.type === 'image/gif' && Decoder ? await decodeAnimated(blob, Decoder) : await decodeStill(blob)
     if (token !== decodeToken) return
-    frames = decoded
-    cols = preview.width
-    rows = preview.height
+    frames = decoded.frames
+    offsets = []
+    totalMs = 0
+    for (const f of frames) {
+      offsets.push(totalMs)
+      totalMs += Math.max(f.delay, 1)
+    }
+    localEpoch = Date.now()
+    cols = decoded.w
+    rows = decoded.h
     frameIndex = 0
     play()
   } catch {
-    if (token === decodeToken) frames = []
+    if (token !== decodeToken) return
+    frames = []
     draw()
   }
 }
 
+/** Temps écoulé dans l'animation, d'après l'horloge du panneau si elle existe. */
+function elapsedMs(): number | null {
+  const clock = props.clock
+  if (clock) return clock.pausedAtMs ?? Date.now() - clock.epochMs
+  return props.paused ? null : Date.now() - localEpoch
+}
+
+/** Frame à afficher et temps restant avant la suivante. */
+function frameAt(elapsed: number): [number, number] {
+  const t = ((elapsed % totalMs) + totalMs) % totalMs
+  let index = 0
+  while (index + 1 < offsets.length && offsets[index + 1] <= t) index++
+  const end = index + 1 < offsets.length ? offsets[index + 1] : totalMs
+  return [index, end - t]
+}
+
 function play() {
   clearTimeout(timer)
+  if (frames.length < 2 || totalMs === 0) {
+    frameIndex = 0
+    draw()
+    return
+  }
+  const elapsed = elapsedMs()
+  if (elapsed === null) {
+    // Pause sans horloge du panneau : on fige la frame courante.
+    draw()
+    return
+  }
+  const [index, remaining] = frameAt(elapsed)
+  frameIndex = index
   draw()
-  if (props.paused || frames.length < 2) return
-  timer = setTimeout(() => {
-    frameIndex = (frameIndex + 1) % frames.length
-    play()
-  }, frames[frameIndex].delay)
+  const frozen = props.clock ? props.clock.pausedAtMs !== null : false
+  if (!frozen) timer = setTimeout(play, Math.max(remaining, 5))
 }
 
 function draw() {
@@ -125,14 +196,22 @@ function draw() {
   }
 }
 
-watch(() => props.preview, loadPreview)
-watch(() => props.paused, play)
+watch(() => props.src, loadPreview)
+watch(
+  () => props.paused,
+  (paused) => {
+    // Sans horloge du panneau : reprise là où l'aperçu s'était figé.
+    if (!paused && !props.clock) localEpoch = Date.now() - (offsets[frameIndex] ?? 0)
+    play()
+  },
+)
+watch(() => props.clock, play)
 watch(() => [props.brightness, props.online], draw)
 
 onMounted(() => {
   observer = new ResizeObserver(() => draw())
   if (wrapper.value) observer.observe(wrapper.value)
-  void loadPreview(props.preview)
+  void loadPreview(props.src)
 })
 
 onBeforeUnmount(() => {

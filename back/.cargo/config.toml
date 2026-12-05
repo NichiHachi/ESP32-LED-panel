@@ -1,0 +1,5 @@
+# Les tests d'intégration ouvrent chacun un serveur et des WebSockets locaux.
+# Sur ce poste, l'antivirus ralentit fortement les connexions locales
+# simultanées (attentes de 10 à 70 s) : on les exécute donc l'un après l'autre.
+[env]
+RUST_TEST_THREADS = "1"

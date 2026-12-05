@@ -1,4 +1,7 @@
-import { test, expect, mockBackend, makeDevices, waitForMatrix } from './fixtures'
+import { readFileSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
+import type { Page } from '@playwright/test'
+import { test, expect, mockBackend, makeDevices, NOW, waitForMatrix } from './fixtures'
 
 test.describe('Tableau de bord', () => {
   test('affiche l’état du panneau comme la maquette', async ({ page }) => {
@@ -91,16 +94,16 @@ test.describe('Tableau de bord', () => {
     await expect(page.getByTestId('media-tile')).toHaveCount(13)
   })
 
-  test('les événements /ws/app mettent l’écran à jour (télécommande)', async ({ page }) => {
+  test('display_state sur /ws/app met l’écran à jour (télécommande)', async ({ page }) => {
     const backend = await mockBackend(page)
     await page.goto('/')
     await expect(page.getByTestId('current-media')).toHaveText('halteroman.gif')
 
     const devices = makeDevices()
     devices.display!.current_media = 'm4'
-    devices.display!.brightness = 0.3
+    devices.display!.hw_brightness = 19
     devices.display!.options.color_mode = 'GRAYSCALE'
-    backend.push({ type: 'state', ...devices })
+    backend.push({ type: 'display_state', display: devices.display })
 
     await expect(page.getByTestId('current-media')).toHaveText('mario.png')
     await expect(page.getByTestId('brightness-value')).toHaveText('30 %')
@@ -118,5 +121,91 @@ test.describe('Tableau de bord', () => {
     await expect(page.getByTestId('btn-pause')).toBeDisabled()
     await expect(page.getByTestId('brightness-slider')).toBeDisabled()
     await expect(page.getByRole('radio', { name: 'RGB565' })).toBeDisabled()
+  })
+})
+
+test.describe('Aperçu de la matrice', () => {
+  test('l’aperçu est rechargé après la confirmation du serveur, pas avant', async ({ page }) => {
+    const backend = await mockBackend(page)
+    await page.goto('/')
+    await waitForMatrix(page)
+    const previews = () => backend.requests.filter((r) => r.path.endsWith('/preview'))
+    expect(previews()).toHaveLength(1)
+
+    await page.getByRole('radio', { name: 'Niveaux de gris' }).click()
+    const put = await backend.waitForRequest('PUT', '/display/options')
+    await expect.poll(() => previews().length).toBe(2)
+    const reload = previews()[1]
+    expect(reload.seq, 'aperçu demandé après l’envoi des réglages').toBeGreaterThan(put.seq)
+    expect(String(reload.body)).toContain('GRAYSCALE')
+
+    // Changement de média : même règle.
+    await page.getByRole('button', { name: 'Afficher mario.png sur le panneau' }).click()
+    const play = await backend.waitForRequest('POST', '/display/play')
+    await expect.poll(() => previews().length).toBe(3)
+    expect(previews()[2].seq).toBeGreaterThan(play.seq)
+    expect(previews()[2].path).toContain('/media/m4/')
+  })
+
+  test('un fichier de plus de 50 Mo est refusé sans être envoyé', async ({ page }, info) => {
+    const backend = await mockBackend(page)
+    await page.goto('/')
+    // Playwright refuse les tampons de plus de 50 Mo : on passe par un fichier.
+    const file = info.outputPath('enorme.gif')
+    await writeFile(file, Buffer.alloc(50 * 1024 * 1024 + 1))
+    await page.getByTestId('upload-input').setInputFiles(file)
+    await expect(page.getByTestId('error-banner')).toContainText('enorme.gif')
+    expect(backend.requests.filter((r) => r.path === '/media')).toHaveLength(0)
+  })
+})
+
+test.describe('Synchronisation aperçu / panneau', () => {
+  const SYNC_GIF = { body: readFileSync(new URL('./assets/sync.gif', import.meta.url)), contentType: 'image/gif' }
+
+  /** Couleur dominante de la LED centrale de l'aperçu (frames : rouge, vert, bleu, jaune). */
+  const centerColor = (page: Page) =>
+    page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="led-canvas"]')!
+      const [r, g, b] = canvas
+        .getContext('2d')!
+        .getImageData(Math.floor(canvas.width * (32.5 / 64)), Math.floor(canvas.height * (16.5 / 32)), 1, 1).data
+      if (r > 100 && g > 100) return 'jaune'
+      if (r > 100) return 'rouge'
+      if (g > 100) return 'vert'
+      if (b > 100) return 'bleu'
+      return 'éteint'
+    })
+
+  test('l’aperçu animé affiche la frame de l’horloge du panneau', async ({ page }) => {
+    const devices = makeDevices()
+    // 450 ms après le début : frame 3 (200 ms par frame) → bleu.
+    devices.display!.playback = { started_at: new Date(NOW.getTime() - 450).toISOString(), paused_at_ms: null }
+    const backend = await mockBackend(page, { devices, preview: SYNC_GIF })
+    await page.goto('/')
+    await expect.poll(() => centerColor(page)).toBe('bleu')
+
+    // Pause publiée par le panneau à 650 ms : frame 4 (jaune), figée.
+    devices.display!.playback = { started_at: devices.display!.playback.started_at, paused_at_ms: 650 }
+    devices.display!.paused = true
+    backend.push({ type: 'display_state', display: devices.display })
+    await expect.poll(() => centerColor(page)).toBe('jaune')
+
+    // Nouveau départ de l'animation sur le panneau : retour à la frame 1.
+    devices.display!.playback = { started_at: NOW.toISOString(), paused_at_ms: null }
+    devices.display!.paused = false
+    backend.push({ type: 'display_state', display: devices.display })
+    await expect.poll(() => centerColor(page)).toBe('rouge')
+  })
+
+  test('l’écart d’horloge entre serveur et navigateur est corrigé', async ({ page }) => {
+    const devices = makeDevices()
+    // Serveur en avance de 10 s sur le navigateur : son « maintenant » est NOW + 10 s.
+    const serverNow = NOW.getTime() + 10_000
+    devices.display!.server_time = new Date(serverNow).toISOString()
+    devices.display!.playback = { started_at: new Date(serverNow - 250).toISOString(), paused_at_ms: null }
+    await mockBackend(page, { devices, preview: SYNC_GIF })
+    await page.goto('/')
+    // 250 ms écoulées côté serveur → frame 2 (vert), malgré l'écart de 10 s.
+    await expect.poll(() => centerColor(page)).toBe('vert')
   })
 })

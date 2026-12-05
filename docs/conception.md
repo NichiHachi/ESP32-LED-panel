@@ -153,6 +153,39 @@ flowchart TB
   PROTO --> ID
 ```
 
+#### Tâches FreeRTOS
+
+Chaque firmware est découpé en tâches FreeRTOS qui communiquent par files de messages. Le client WebSocket n'étant pas thread-safe, une seule tâche (`net`) y accède ; de même, une seule tâche pilote chaque actionneur.
+
+**Panneau** (`src/main.cpp`, `src/display/DisplayRole`)
+
+| Tâche | Cœur | Priorité | Type | Rôle |
+|---|---|---|---|---|
+| `net` | 0 | 3 | communication | WebSocket : reçoit frames et commandes, envoie les ACK |
+| `display` | 1 | 2 | actionneur | Affiche les frames, applique la luminosité, écran d'attente |
+| `boot_btn` | 1 | 1 | capteur | Bouton BOOT maintenu 5 s : réinitialise le Wi-Fi |
+
+```mermaid
+flowchart LR
+  WS(("Serveur")) -->|frame binaire| NET["net (cœur 0)"]
+  NET -->|tampon libre ← pool de 3| POOL[("Pool de tampons")]
+  NET -->|file d'affichage<br/>frame / luminosité| DISP["display (cœur 1)"]
+  DISP -->|rend le tampon| POOL
+  DISP -->|file des ACK| NET
+  NET -->|"{type:ack}"| WS
+  DISP --> DALLE["Dalle LED (DMA)"]
+  BTN["boot_btn"] -.->|reset Wi-Fi| NET
+```
+
+**Télécommande** (`src/remote/`)
+
+| Tâche | Cœur | Priorité | Période | Type | Rôle |
+|---|---|---|---|---|---|
+| `net` | 0 | 3 | 2 ms | communication | WebSocket : envoie les messages `input` de la file d'événements |
+| `buttons` | 1 | 2 | 5 ms | capteur | 6 boutons, anti-rebond 30 ms, appui long Fit = reset Wi-Fi |
+| `pot` | 1 | 1 | 25 ms | capteur | Potentiomètre : moyenne sur 8 mesures, seuil 2 %, 10 messages/s max |
+| `led` | 1 | 1 | — | actionneur | LED d'état : clignote sans serveur, fixe une fois connectée |
+
 ### 4.3 Modèle de données côté serveur
 
 ```mermaid
@@ -258,6 +291,13 @@ Actions de la télécommande : `prev`, `next`, `brightness`, `cycle_color_mode`,
 
 | Méthode | Route | Rôle |
 |---|---|---|
+| `GET` | `/api/auth/status` | Public : `{"has_users": bool}` (faut-il créer le premier compte ?) |
+| `POST` | `/api/auth/setup` | Public, tant qu'aucun compte n'existe : crée le premier compte et ouvre la session |
+| `POST` | `/api/auth/login` | Public : `{"username","password"}` → cookie de session + `{"token","user"}` |
+| `POST` | `/api/auth/logout` | Ferme la session |
+| `GET` | `/api/auth/me` | Utilisateur connecté |
+| `GET` / `POST` | `/api/users` | Liste / création d'un compte (par un utilisateur connecté) |
+| `DELETE` | `/api/users/{username}` | Supprime un compte (pas le sien) et ferme ses sessions |
 | `GET` | `/api/devices` | État du panneau et de la télécommande |
 | `GET` / `PUT` | `/api/display/options` | Lire / modifier les `RenderOptions` |
 | `PUT` | `/api/display/brightness` | `{"value":0.62}` |
@@ -268,6 +308,8 @@ Actions de la télécommande : `prev`, `next`, `brightness`, `cycle_color_mode`,
 | `GET` | `/api/media/{id}/thumbnail` | Vignette |
 | `GET` | `/api/media/{id}/preview` | Rendu converti pour le panneau (PNG / GIF) |
 | `WS` | `/ws/app` | Événements poussés à l'appli : `device_online`, `device_offline`, `display_state`, `journal` |
+
+Toutes les routes, sauf `/api/auth/status`, `/setup`, `/login`, `/logout` et `/ws/device`, exigent une session : cookie `led_session` (`HttpOnly`, posé à la connexion, envoyé aussi par les images et `/ws/app`) ou en-tête `Authorization: Bearer <token>`. Sans session : `401`. Mots de passe hachés avec Argon2 dans `data/users.json`. Les objets (`/ws/device`) ne sont pas authentifiés : la sécurisation des échanges n'est pas exigée par le sujet. Chaque entrée du journal faite depuis l'appli porte le nom de l'utilisateur (`user`).
 
 ## 5. Maquette de l'application web
 
@@ -359,3 +401,23 @@ sequenceDiagram
 2. Pendant la coupure, Alex appuie sur ▶ à la télécommande. Le serveur avance quand même dans la galerie, l'appli le montre, et le journal indique « panneau hors ligne ».
 3. Au rebranchement, le panneau rejoint le Wi-Fi (identifiants en NVS) et retrouve le serveur par mDNS. Il renvoie `hello`.
 4. Le serveur reconnaît `panel-A1B2C3` et lui renvoie la luminosité et le média courant avec ses réglages. Le panneau reprend exactement où il en était, sans intervention.
+
+## 8. Écarts avec l'existant et étapes de réalisation
+
+| Existant | Cible |
+|---|---|
+| Une seule connexion WebSocket, sans savoir qui est connecté | Une session par objet (panneau, télécommande), identifiée par le `hello` |
+| Taille de matrice dans `config.json` | Taille annoncée par le panneau (`caps`) |
+| Wi-Fi dans `secrets.h`, IP du serveur en dur | Portail captif + NVS, découverte mDNS |
+| Médias non stockés côté serveur | Galerie `data/media/` + `index.json` |
+| Routes `/`, `/config`, `/esp`, `/esp/ws` | API `/api/...`, `/ws/device`, `/ws/app`, front servi par le back |
+| — | Firmware de la télécommande |
+| Front actuel | Nouveau front d'après la maquette |
+
+Ordre de réalisation proposé :
+1. Back : message `hello`, sessions par objet, état du panneau persistant.
+2. Back : galerie persistante et commandes `next` / `prev` / `play` / `pause`.
+3. Firmware de la télécommande : boutons et potentiomètre, messages `input`.
+4. Nouveau front Vue d'après la maquette, connecté à `/ws/app`.
+5. Firmware : portail captif + mDNS, profils PlatformIO.
+6. Tests de bout en bout. L'émulateur `emulator.py` permet de travailler sans le panneau ; il doit lui aussi envoyer `hello`.

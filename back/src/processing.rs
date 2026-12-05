@@ -60,12 +60,14 @@ pub fn fit(raw: &[u8], sw: usize, sh: usize, matrix: &MatrixConfig, options: &Op
         FitMode::Stretch => downsample(raw, sw, sh, tw, th),
         FitMode::Crop => {
             let scale = (tw as f32 / sw as f32).max(th as f32 / sh as f32);
+            // Arrondi au-dessus et jamais sous la cible : une troncature pouvait
+            // donner 63 au lieu de 64, et `scaled.width - tw` débordait.
             let scaled = downsample(
                 raw,
                 sw,
                 sh,
-                (sw as f32 * scale) as usize,
-                (sh as f32 * scale) as usize,
+                ((sw as f32 * scale).ceil() as usize).max(tw),
+                ((sh as f32 * scale).ceil() as usize).max(th),
             );
             let x0 = (scaled.width - tw) / 2;
             let y0 = (scaled.height - th) / 2;
@@ -88,8 +90,8 @@ pub fn fit(raw: &[u8], sw: usize, sh: usize, matrix: &MatrixConfig, options: &Op
                 raw,
                 sw,
                 sh,
-                (sw as f32 * scale).max(1.0) as usize,
-                (sh as f32 * scale).max(1.0) as usize,
+                ((sw as f32 * scale).round() as usize).clamp(1, tw),
+                ((sh as f32 * scale).round() as usize).clamp(1, th),
             );
             let mut frame = Frame {
                 width: tw,
@@ -117,7 +119,7 @@ pub fn transform(mut frame: Frame, options: &Options, max_colors: i32) -> Frame 
             if options.gamma != 1.0 {
                 v = v.clamp(0.0, 1.0).powf(options.gamma);
             }
-            (v * 255.0).clamp(0.0, 255.0) as u8
+            (v * 255.0).round().clamp(0.0, 255.0) as u8
         };
         p.r = correction(p.r);
         p.g = correction(p.g);
@@ -153,7 +155,9 @@ pub fn transform(mut frame: Frame, options: &Options, max_colors: i32) -> Frame 
                 270 => (sy, frame.width - 1 - sx),
                 _ => (sx, sy),
             };
-            rotated.pixels[dy * nw + dx] = frame.pixels[sy * frame.width + sx];
+            // (sx, sy) est la position miroir : le pixel source se lit à sa place
+            // d'origine (x, y). Lire en (sx, sy) annulait le miroir.
+            rotated.pixels[dy * nw + dx] = frame.pixels[y * frame.width + x];
         }
     }
     match options.color_mode {
@@ -236,22 +240,85 @@ fn distance(p: &Rgb, c: &[f32; 3]) -> f32 {
     (p.r as f32 - c[0]).powi(2) + (p.g as f32 - c[1]).powi(2) + (p.b as f32 - c[2]).powi(2)
 }
 impl Frame {
-    /// Convertit les pixels en buffer binaire RGB888 brut (3 octets / pixel)
-    pub fn to_raw_rgb888(&self, serpentine: bool) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.width * self.height * 3);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let sx = if serpentine && y % 2 == 1 {
-                    self.width - 1 - x
-                } else {
-                    x
-                };
-                let p = self.pixels[y * self.width + sx];
-                bytes.push(p.r);
-                bytes.push(p.g);
-                bytes.push(p.b);
-            }
+    /// Buffer binaire RGB888 brut (3 octets par pixel, ligne par ligne) : format
+    /// des frames envoyées au panneau (§4.4).
+    pub fn to_raw_rgb888(&self) -> Vec<u8> {
+        self.pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Image 3×2 dont chaque pixel est unique : r = x, g = y.
+    fn frame() -> Frame {
+        let (w, h) = (3, 2);
+        Frame {
+            width: w,
+            height: h,
+            pixels: (0..h).flat_map(|y| (0..w).map(move |x| Rgb { r: x as u8, g: y as u8, b: 0 })).collect(),
+            duration_ms: 0,
         }
-        bytes
+    }
+
+    fn options(flip_h: bool, flip_v: bool, rotation: i32) -> Options {
+        Options {
+            fit_mode: FitMode::Stretch,
+            color_mode: ColorMode::Rgb888,
+            background_color: Rgb::default(),
+            brightness: 1.0,
+            contrast: 1.0,
+            gamma: 1.0,
+            rotation_deg: rotation,
+            flip_horizontal: flip_h,
+            flip_vertical: flip_v,
+        }
+    }
+
+    /// Coordonnées source (x, y) du pixel affiché en (dx, dy).
+    fn at(f: &Frame, dx: usize, dy: usize) -> (u8, u8) {
+        let p = f.pixels[dy * f.width + dx];
+        (p.r, p.g)
+    }
+
+    #[test]
+    fn miroir_horizontal_inverse_les_colonnes() {
+        let out = transform(frame(), &options(true, false, 0), 64);
+        assert_eq!(at(&out, 0, 0), (2, 0));
+        assert_eq!(at(&out, 2, 1), (0, 1));
+    }
+
+    #[test]
+    fn miroir_vertical_inverse_les_lignes() {
+        let out = transform(frame(), &options(false, true, 0), 64);
+        assert_eq!(at(&out, 0, 0), (0, 1));
+        assert_eq!(at(&out, 2, 1), (2, 0));
+    }
+
+    #[test]
+    fn deux_miroirs_equivalent_a_une_rotation_de_180() {
+        let both = transform(frame(), &options(true, true, 0), 64);
+        let rotated = transform(frame(), &options(false, false, 180), 64);
+        assert_eq!(both.pixels, rotated.pixels);
+        assert_eq!(at(&both, 0, 0), (2, 1));
+    }
+
+    #[test]
+    fn sans_option_l_image_est_inchangee() {
+        let out = transform(frame(), &options(false, false, 0), 64);
+        assert_eq!(out.pixels, frame().pixels);
+    }
+
+    #[test]
+    fn rotation_90_puis_miroir() {
+        // Rotation 90° (sens horaire) : 3×2 → 2×3, le coin haut-gauche source
+        // part en haut à droite.
+        let out = transform(frame(), &options(false, false, 90), 64);
+        assert_eq!((out.width, out.height), (2, 3));
+        assert_eq!(at(&out, 1, 0), (0, 0));
+        // Avec miroir horizontal, la colonne source 2 passe en tête.
+        let out = transform(frame(), &options(true, false, 90), 64);
+        assert_eq!(at(&out, 1, 0), (2, 0));
     }
 }
