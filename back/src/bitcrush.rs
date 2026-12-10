@@ -8,6 +8,11 @@
 //! Le WAV produit conserve le format de la source (canaux et fréquence
 //! d'échantillonnage), il peut donc remplacer directement la piste d'origine
 //! dans le lecteur du navigateur.
+//!
+//! La quantification se fait en flottant (f64), de 4 à 64 bits. Jusqu'à 16 bits
+//! le WAV est en entiers 16 bits (fichier compact) ; au-delà, en flottants 32 bits.
+//! Un flottant 32 bits ne porte que 24 bits de précision : au-delà de 24 bits,
+//! le son n'est plus modifié (la source AAC décodée l'est déjà à cette précision).
 
 use hound::{SampleFormat, WavSpec, WavWriter};
 use std::{
@@ -26,31 +31,34 @@ use symphonia::core::{
 };
 
 /// Résolution minimale (grain très marqué) et maximale (aucune perte).
-pub const MIN_BITS: u8 = 2;
-pub const MAX_BITS: u8 = 16;
+pub const MIN_BITS: u8 = 4;
+pub const MAX_BITS: u8 = 64;
+/// Au-delà, le WAV est écrit en flottants 32 bits.
+const INT16_MAX_BITS: u8 = 16;
+/// Précision d'un f32 (mantisse) : quantifier plus finement ne change rien.
+const F32_PRECISION_BITS: u8 = 24;
 /// Facteur de sous-échantillonnage : 1 = aucun, 32 = très destructeur.
 pub const MIN_DOWNSAMPLE: usize = 1;
 pub const MAX_DOWNSAMPLE: usize = 32;
 
-/// Quantifie un sample sur `bits` bits (16 = inchangé).
+/// Quantifie un sample (dans [-1, 1]) sur `bits` bits.
 ///
 /// On arrondit au palier le plus proche plutôt que de tronquer : la troncature
-/// en complément à deux décalerait le signal vers les valeurs négatives (souffle
-/// continu), ce qui n'est pas le grain « crush » recherché.
-pub fn crush_sample(sample: i16, bits: u8) -> i16 {
+/// décalerait le signal vers les valeurs négatives (souffle continu), ce qui
+/// n'est pas le grain « crush » recherché.
+pub fn crush_sample(sample: f32, bits: u8) -> f32 {
     let bits = bits.clamp(MIN_BITS, MAX_BITS);
-    if bits >= MAX_BITS {
+    if bits > F32_PRECISION_BITS {
         return sample;
     }
-    // Pas de quantification : 2^(bits-1) paliers sur chaque demi-amplitude.
-    let step = 32768i32 >> (bits - 1);
-    let amplitude = sample as i32;
-    let rounded = if amplitude >= 0 {
-        (amplitude + step / 2) / step * step
-    } else {
-        (amplitude - step / 2) / step * step
-    };
-    rounded.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+    // 2^(bits-1) paliers sur chaque demi-amplitude.
+    let step = (0.5f64).powi(bits as i32 - 1);
+    ((sample as f64 / step).round() * step).clamp(-1.0, 1.0) as f32
+}
+
+/// Sample flottant → entier 16 bits (exact pour une quantification ≤ 16 bits).
+fn to_i16(sample: f32) -> i16 {
+    (sample as f64 * 32768.0).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16
 }
 
 /// Décode `src` (m4a/AAC) et écrit dans `dst` un WAV bitcrushé.
@@ -81,7 +89,8 @@ pub fn render_m4a(src: &Path, dst: &Path, bits: u8, downsample: usize) -> Result
     let mut writer: Option<WavWriter<BufWriter<File>>> = None;
     let mut channels = 0usize;
     // Dernier échantillon conservé pour chaque canal (sample & hold).
-    let mut held = Vec::new();
+    let mut held: Vec<f32> = Vec::new();
+    let float_output = bits > INT16_MAX_BITS;
     let mut frame: u64 = 0;
     loop {
         let packet = match format.next_packet() {
@@ -112,17 +121,17 @@ pub fn render_m4a(src: &Path, dst: &Path, bits: u8, downsample: usize) -> Result
             let wav_spec = WavSpec {
                 channels: channels as u16,
                 sample_rate: spec.rate,
-                bits_per_sample: 16,
-                sample_format: SampleFormat::Int,
+                bits_per_sample: if float_output { 32 } else { 16 },
+                sample_format: if float_output { SampleFormat::Float } else { SampleFormat::Int },
             };
             let file = File::create(dst).map_err(|e| format!("création du WAV impossible : {e}"))?;
             writer = Some(
                 WavWriter::new(BufWriter::new(file), wav_spec)
                     .map_err(|e| format!("en-tête WAV impossible : {e}"))?,
             );
-            held = vec![0i16; channels];
+            held = vec![0.0; channels];
         }
-        let mut samples = SampleBuffer::<i16>::new(decoded.capacity() as u64, *decoded.spec());
+        let mut samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
         samples.copy_interleaved_ref(decoded);
         let writer = writer.as_mut().expect("créé juste au-dessus");
         for chunk in samples.samples().chunks_exact(channels) {
@@ -132,7 +141,8 @@ pub fn render_m4a(src: &Path, dst: &Path, bits: u8, downsample: usize) -> Result
                 }
             }
             for &sample in &held {
-                writer.write_sample(sample).map_err(|e| format!("écriture WAV impossible : {e}"))?;
+                let written = if float_output { writer.write_sample(sample) } else { writer.write_sample(to_i16(sample)) };
+                written.map_err(|e| format!("écriture WAV impossible : {e}"))?;
             }
             frame += 1;
         }
@@ -147,28 +157,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seize_bits_ne_change_rien() {
+    fn au_dela_de_24_bits_rien_ne_change() {
+        for sample in [-1.0f32, -0.123_456_7, 0.0, 1e-7, 0.987_654_3, 1.0] {
+            for bits in [25, 32, 48, 64, 200] {
+                assert_eq!(crush_sample(sample, bits), sample);
+            }
+        }
+    }
+
+    #[test]
+    fn seize_bits_reste_exact_en_entiers() {
         for sample in [i16::MIN, -12345, -1, 0, 1, 12345, i16::MAX] {
-            assert_eq!(crush_sample(sample, 16), sample);
-            assert_eq!(crush_sample(sample, 32), sample);
+            let x = sample as f32 / 32768.0;
+            assert_eq!(to_i16(crush_sample(x, 16)), sample);
         }
     }
 
     #[test]
     fn quantification_arrondit_au_palier_le_plus_proche() {
-        // 8 bits → un pas de 256 (2^16 / 2^8).
-        assert_eq!(crush_sample(1000, 8), 1024);
-        assert_eq!(crush_sample(-1000, 8), -1024);
-        assert_eq!(crush_sample(100, 8), 0);
-        assert_eq!(crush_sample(200, 8), 256);
-        // Extrêmes bornés à l'intervalle i16.
-        assert_eq!(crush_sample(i16::MIN, 8), i16::MIN);
-        assert_eq!(crush_sample(i16::MAX, 8), i16::MAX);
+        // 8 bits → un pas de 1/128 (256 en échelle 16 bits).
+        let q = |v: i16| to_i16(crush_sample(v as f32 / 32768.0, 8));
+        assert_eq!(q(1000), 1024);
+        assert_eq!(q(-1000), -1024);
+        assert_eq!(q(100), 0);
+        assert_eq!(q(200), 256);
+        assert_eq!(q(i16::MIN), i16::MIN);
+        assert_eq!(q(i16::MAX), i16::MAX);
+        // 4 bits : 8 paliers par demi-amplitude.
+        assert_eq!(crush_sample(0.3, 4), 0.25);
+        assert_eq!(crush_sample(-0.2, 4), -0.25);
+        // 32 bits plus fin que 20 bits : l'erreur diminue avec la résolution.
+        let x = 0.123_456_78f32;
+        assert!((crush_sample(x, 20) - x).abs() <= (crush_sample(x, 12) - x).abs());
     }
 
     #[test]
     fn reglages_hors_bornes_sont_ramenes_dans_l_intervalle() {
-        assert_eq!(crush_sample(1000, 0), crush_sample(1000, MIN_BITS));
-        assert_eq!(crush_sample(1000, 200), crush_sample(1000, MAX_BITS));
+        assert_eq!(crush_sample(0.3, 0), crush_sample(0.3, MIN_BITS));
+        assert_eq!(crush_sample(0.3, 255), crush_sample(0.3, MAX_BITS));
     }
 }

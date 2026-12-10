@@ -621,9 +621,19 @@ async fn video_avec_son() {
     let sample_rate = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]);
     assert_eq!(channels, 2);
     assert!(sample_rate > 0);
-    let data_len = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]) as f64;
-    let seconds = data_len / (channels as f64 * 2.0 * sample_rate as f64);
+    assert_eq!(wav_bits(&wav), 16, "≤ 16 bits : WAV entier 16 bits");
+    let seconds = wav_data_len(&wav) as f64 / (channels as f64 * 2.0 * sample_rate as f64);
     assert!((1.8..=2.2).contains(&seconds), "durée conservée : {seconds} s");
+
+    // Au-delà de 16 bits (jusqu'à 64) : WAV flottant 32 bits, même durée.
+    let (code, wav64, _) = server.call("GET", &format!("/api/media/{id}/bitcrush_audio?bits=64&downsample=1"), None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(wav_bits(&wav64), 32, "> 16 bits : WAV flottant 32 bits");
+    let seconds = wav_data_len(&wav64) as f64 / (channels as f64 * 4.0 * sample_rate as f64);
+    assert!((1.8..=2.2).contains(&seconds), "durée conservée en 64 bits : {seconds} s");
+    // Valeur au-delà de la borne ramenée à 64 bits (même fichier).
+    let (_, wav_max, _) = server.call("GET", &format!("/api/media/{id}/bitcrush_audio?bits=200&downsample=1"), None).await;
+    assert_eq!(wav_max, wav64);
 
     // Lecture partielle : le WAV est servi comme l'audio d'origine.
     let request = Request::builder()
@@ -658,6 +668,28 @@ async fn video_avec_son() {
     assert_eq!(code, StatusCode::NO_CONTENT);
     assert!(!audio_file.exists());
     assert_eq!(variants(), 0, "variantes bitcrush supprimées avec la vidéo");
+}
+
+/// Chunk d'un WAV (RIFF) : (contenu) du premier chunk `id`.
+fn wav_chunk<'a>(wav: &'a [u8], id: &[u8; 4]) -> &'a [u8] {
+    let mut at = 12;
+    while at + 8 <= wav.len() {
+        let len = u32::from_le_bytes(wav[at + 4..at + 8].try_into().unwrap()) as usize;
+        if &wav[at..at + 4] == id {
+            return &wav[at + 8..(at + 8 + len).min(wav.len())];
+        }
+        at += 8 + len + (len & 1);
+    }
+    panic!("chunk {} absent", String::from_utf8_lossy(id));
+}
+
+fn wav_bits(wav: &[u8]) -> u16 {
+    let fmt = wav_chunk(wav, b"fmt ");
+    u16::from_le_bytes([fmt[14], fmt[15]])
+}
+
+fn wav_data_len(wav: &[u8]) -> usize {
+    wav_chunk(wav, b"data").len()
 }
 
 /// Indice de frame d'après le rouge du pixel central (frames de test : rouge = i × step).

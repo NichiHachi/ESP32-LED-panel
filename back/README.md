@@ -46,7 +46,7 @@ cargo test               # tests unitaires + intégration (faux panneau et fauss
 | `GET` | `/api/media/{id}/thumbnail` | PNG |
 | `GET` | `/api/media/{id}/preview` | Rendu pour le panneau, réglages appliqués : PNG (image fixe), GIF (animation) ou MP4 (vidéo), mis en cache |
 | `GET` | `/api/media/{id}/audio` | Bande son d'une vidéo (AAC, `Range` accepté pour les sauts) ; `404` sans son |
-| `GET` | `/api/media/{id}/bitcrush_audio` | Bande son dégradée en WAV (`?bits=2..16&downsample=1..32`), calculée une fois puis servie avec `Range` ; `404` sans son |
+| `GET` | `/api/media/{id}/bitcrush_audio` | Bande son dégradée en WAV (`?bits=4..64&downsample=1..32` ; entier 16 bits jusqu'à 16 bits, flottant 32 bits au-delà), calculée une fois puis servie avec `Range` ; `404` sans son |
 | `WS` | `/ws/app` | Rejoue le journal, puis `device_online`, `device_offline`, `display_state` (avec `playback` : début, pause et durée de l'animation), `journal` |
 
 **Authentification** : toutes les routes sauf `/api/auth/status|setup|login|logout` et `/ws/device` exigent une session : cookie `led_session` (navigateur) ou `Authorization: Bearer <token>` (Postman, curl). Comptes dans `data/users.json` (mots de passe hachés Argon2), sessions de 30 jours dans `data/sessions.json`.

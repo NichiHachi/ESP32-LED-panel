@@ -24,7 +24,8 @@ const SYNC_INTERVAL_MS = 200
 const APPLY_DELAY_MS = 250
 const STORAGE_KEY = 'led-panel.sound'
 
-const BITS = { min: 2, max: 16, default: 8 }
+/** 4 à 64 bits (au-delà de 24 bits, le son n'est plus modifié). */
+const BITS = { min: 4, max: 64, default: 8 }
 const DOWNSAMPLE = { min: 1, max: 32, default: 4 }
 
 const store = useAppStore()

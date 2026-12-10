@@ -258,7 +258,7 @@ pub async fn audio(State(app): State<App>, Path(id): Path<String>, request: Requ
 
 #[derive(Deserialize)]
 pub struct BitcrushQuery {
-    /// Résolution conservée, 2..16 (16 = source intacte).
+    /// Résolution conservée, 4..64 (au-delà de 24 bits : source intacte).
     #[serde(alias = "bit_depth")]
     bits: Option<u8>,
     /// Un échantillon gardé sur N, 1..32.

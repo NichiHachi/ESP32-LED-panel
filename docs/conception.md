@@ -310,7 +310,7 @@ Actions de la télécommande : `prev`, `next`, `brightness`, `cycle_color_mode`,
 | `GET` | `/api/media/{id}/thumbnail` | Vignette |
 | `GET` | `/api/media/{id}/preview` | Rendu converti pour le panneau (PNG / GIF / MP4) |
 | `GET` | `/api/media/{id}/audio` | Bande son d'une vidéo (AAC, requêtes `Range` acceptées) ; `404` si la vidéo n'a pas de son |
-| `GET` | `/api/media/{id}/bitcrush_audio` | Bande son dégradée (WAV) : `?bits=2..16&downsample=1..32`, même durée et mêmes canaux ; `Range` accepté ; `404` sans son |
+| `GET` | `/api/media/{id}/bitcrush_audio` | Bande son dégradée (WAV) : `?bits=4..64&downsample=1..32` (WAV 16 bits jusqu'à 16 bits, flottant 32 bits au-delà ; aucune perte au-delà de 24 bits), même durée et mêmes canaux ; `Range` accepté ; `404` sans son |
 | `WS` | `/ws/app` | Événements poussés à l'appli : `device_online`, `device_offline`, `display_state`, `journal` |
 
 Toutes les routes, sauf `/api/auth/status`, `/setup`, `/login`, `/logout` et `/ws/device`, exigent une session : cookie `led_session` (`HttpOnly`, posé à la connexion, envoyé aussi par les images et `/ws/app`) ou en-tête `Authorization: Bearer <token>`. Sans session : `401`. Mots de passe hachés avec Argon2 dans `data/users.json`. Les objets (`/ws/device`) ne sont pas authentifiés : la sécurisation des échanges n'est pas exigée par le sujet. Chaque entrée du journal faite depuis l'appli porte le nom de l'utilisateur (`user`).
