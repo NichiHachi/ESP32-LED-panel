@@ -1,0 +1,12 @@
+.git
+.idea
+.vscode
+**/target
+**/node_modules
+**/dist
+**/playwright-report
+**/test-results
+back/data
+unziped
+SUM2033GAS2-ESP32-PWM-LED-MATRIX/.pio
+*.log

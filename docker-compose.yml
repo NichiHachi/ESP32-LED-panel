@@ -1,0 +1,30 @@
+services:
+  back:
+    build:
+      context: ./back
+      dockerfile: Dockerfile
+    container_name: esp-led-back
+    restart: unless-stopped
+    ports:
+      - "18080:18080"
+    environment:
+      - LED_DATA_DIR=/data
+      - RUST_LOG=esp_led_manager=info,tower_http=info
+      # Décommentez pour forcer l'IP annoncée en mDNS :
+      # - LED_ADVERTISE_IP=192.168.1.113
+    volumes:
+      - back-data:/data
+
+  front:
+    build:
+      context: ./front
+      dockerfile: Dockerfile
+    container_name: esp-led-front
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    depends_on:
+      - back
+
+volumes:
+  back-data:
