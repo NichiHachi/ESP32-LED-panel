@@ -61,7 +61,7 @@ pub fn is_video(head: &[u8]) -> bool {
 }
 
 fn tool(env: &str, default: &str) -> Command {
-    let mut command = Command::new(std::env::var(env).unwrap_or_else(|_| default.into()));
+    let command = Command::new(std::env::var(env).unwrap_or_else(|_| default.into()));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
