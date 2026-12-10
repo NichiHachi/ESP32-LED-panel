@@ -1,7 +1,6 @@
 //! API REST `/api` et WebSocket `/ws/app` (docs/conception.md §4.5).
 
 use axum::{
-    body::to_bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Request, State,
@@ -11,9 +10,11 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use futures_util::stream;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::{path::Path as FsPath, sync::Arc};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::debug;
 
@@ -27,8 +28,10 @@ use crate::{
     state::App,
 };
 
-/// Taille maximale d'une requête d'import (plusieurs fichiers).
-const MAX_UPLOAD_BODY: usize = 4 * MAX_FILE_SIZE;
+/// Taille maximale d'une requête d'import (plusieurs fichiers + en-têtes multipart).
+const MAX_UPLOAD_BODY: u64 = 4 * MAX_FILE_SIZE;
+/// Nombre maximal d'aperçus gardés en mémoire.
+const PREVIEW_CACHE_SIZE: usize = 16;
 
 type ApiResult<T> = Result<T, ApiError>;
 
@@ -89,6 +92,17 @@ pub async fn play(
 }
 
 #[derive(Deserialize)]
+pub struct SeekBody {
+    position_ms: u64,
+}
+
+/// `POST /api/display/seek` — `{"position_ms": …}`
+pub async fn seek(State(app): State<App>, Json(body): Json<SeekBody>) -> ApiResult<StatusCode> {
+    actions::seek(&app, body.position_ms)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
 pub struct CommandBody {
     action: Command,
 }
@@ -111,42 +125,87 @@ pub async fn list_media(State(app): State<App>) -> Json<Value> {
 }
 
 /// `POST /api/media` — multipart (champ `image`, plusieurs fichiers possibles)
-/// ou corps binaire brut.
+/// ou corps binaire brut. Les fichiers sont écrits sur disque au fil de l'eau :
+/// la mémoire du serveur ne dépend pas de leur taille (jusqu'à 400 Mo chacun).
 pub async fn upload_media(
     State(app): State<App>,
     Extension(user): Extension<CurrentUser>,
     request: Request,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let files = read_upload(request).await?;
+    let upload_dir = app.lock().gallery.upload_dir();
+    let files = read_upload(request, &upload_dir)
+        .await
+        .inspect_err(|e| tracing::warn!(status = %e.0, error = %e.1, "Réception de l'import impossible"))?;
     let added = gallery::import(&app, files, &Who::app(user.0)).await?;
     Ok((StatusCode::CREATED, Json(json!(added))))
 }
 
-async fn read_upload(request: Request) -> ApiResult<Vec<UploadedFile>> {
-    let content_type = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
-    let body = to_bytes(request.into_body(), MAX_UPLOAD_BODY)
+fn too_large() -> ApiError {
+    ApiError(StatusCode::PAYLOAD_TOO_LARGE, "Fichier trop volumineux (400 Mo maximum).".into())
+}
+
+/// Crée un fichier temporaire unique dans le dossier d'import.
+async fn temp_file(dir: &FsPath, name: &str) -> ApiResult<(UploadedFile, tokio::fs::File)> {
+    tokio::fs::create_dir_all(dir).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let path = dir.join(format!("{}-{}", chrono::Utc::now().timestamp_micros(), std::process::id()));
+    let file = tokio::fs::File::create(&path)
         .await
-        .map_err(|_| ApiError(StatusCode::PAYLOAD_TOO_LARGE, "Import trop volumineux.".into()))?;
-    if body.is_empty() {
-        return Err(ApiError::bad_request("Aucun fichier reçu."));
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok((UploadedFile { name: name.to_owned(), path }, file))
+}
+
+async fn read_upload(request: Request, dir: &FsPath) -> ApiResult<Vec<UploadedFile>> {
+    let headers = request.headers().clone();
+    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    // Refus immédiat d'un envoi annoncé trop gros, avant d'en lire le moindre octet.
+    let announced = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if announced.is_some_and(|len| len > MAX_UPLOAD_BODY) {
+        return Err(too_large());
     }
+    let body = request.into_body().into_data_stream();
+
     if !content_type.starts_with("multipart/form-data") {
-        return Ok(vec![UploadedFile { name: "image".into(), bytes: body.to_vec() }]);
+        let (upload, mut file) = temp_file(dir, "image").await?;
+        let mut written = 0u64;
+        let mut body = body;
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(|e| ApiError::bad_request(e.to_string()))?;
+            written += chunk.len() as u64;
+            if written > MAX_FILE_SIZE {
+                return Err(too_large());
+            }
+            file.write_all(&chunk).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        file.flush().await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if written == 0 {
+            return Err(ApiError::bad_request("Aucun fichier reçu."));
+        }
+        return Ok(vec![upload]);
     }
+
     let boundary = multer::parse_boundary(&content_type).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let mut multipart = multer::Multipart::new(stream::once(async move { Ok::<_, std::convert::Infallible>(body) }), boundary);
+    let mut multipart = multer::Multipart::new(body, boundary);
     let mut files = Vec::new();
-    while let Some(field) = multipart.next_field().await.map_err(|e| ApiError::bad_request(e.to_string()))? {
+    while let Some(mut field) = multipart.next_field().await.map_err(|e| ApiError::bad_request(e.to_string()))? {
         let file_name = field.file_name().map(str::to_owned);
-        let is_file = field.name() == Some("image") || file_name.is_some();
-        let bytes = field.bytes().await.map_err(|e| ApiError::bad_request(e.to_string()))?;
-        if is_file && !bytes.is_empty() {
-            files.push(UploadedFile { name: file_name.unwrap_or_else(|| "image".into()), bytes: bytes.to_vec() });
+        if field.name() != Some("image") && file_name.is_none() {
+            continue;
+        }
+        let (upload, mut file) = temp_file(dir, file_name.as_deref().unwrap_or("image")).await?;
+        let mut written = 0u64;
+        while let Some(chunk) = field.chunk().await.map_err(|e| ApiError::bad_request(e.to_string()))? {
+            written += chunk.len() as u64;
+            if written > MAX_FILE_SIZE {
+                return Err(too_large());
+            }
+            file.write_all(&chunk).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        file.flush().await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if written > 0 {
+            files.push(upload);
         }
     }
     Ok(files)
@@ -173,10 +232,33 @@ pub async fn thumbnail(State(app): State<App>, Path(id): Path<String>) -> ApiRes
     Ok(([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "max-age=86400")], bytes).into_response())
 }
 
+/// `GET /api/media/{id}/audio` — bande son d'une vidéo (AAC), jouée par le
+/// site en phase avec le panneau. Requêtes `Range` acceptées (saut dans la piste).
+pub async fn audio(State(app): State<App>, Path(id): Path<String>, request: Request) -> ApiResult<Response> {
+    let path = {
+        let st = app.lock();
+        let media = st.gallery.get(&id).ok_or_else(|| ApiError::not_found("Média introuvable"))?;
+        if !media.video.is_some_and(|v| v.audio) {
+            return Err(ApiError::not_found("Cette vidéo n'a pas de son"));
+        }
+        st.gallery.audio_path(&id)
+    };
+    use tower::ServiceExt;
+    let mut response = tower_http::services::ServeFile::new(path)
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|never| match never {});
+    if response.status() == StatusCode::NOT_FOUND {
+        return Err(ApiError::not_found("Bande son introuvable"));
+    }
+    response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("audio/mp4"));
+    Ok(response.into_response())
+}
+
 /// `GET /api/media/{id}/preview` — rendu converti pour le panneau, avec ses
-/// réglages : PNG pour une image fixe, GIF animé pour une animation.
+/// réglages : PNG pour une image fixe, GIF pour une animation, MP4 pour une vidéo.
 pub async fn preview(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Response> {
-    let (path, options, caps) = {
+    let (path, options, caps, key, video) = {
         let st = app.lock();
         let media = st.gallery.get(&id).ok_or_else(|| ApiError::not_found("Média introuvable"))?;
         let (options, caps) = match &st.display {
@@ -186,9 +268,17 @@ pub async fn preview(State(app): State<App>, Path(id): Path<String>) -> ApiResul
                 Capabilities { width: 64, height: 32, chain_length: 1, driver: String::new(), max_fps: 0 },
             ),
         };
-        (st.gallery.file_path(media), options, caps)
+        let key = format!("{id}|{}|{}x{}", serde_json::to_string(&options).unwrap_or_default(), caps.width, caps.height);
+        if let Some((content_type, bytes)) = st.preview_cache.get(&key) {
+            return Ok(preview_response(content_type, bytes.as_ref().clone()));
+        }
+        (st.gallery.file_path(media), options, caps, key, media.video)
     };
     let encoded = tokio::task::spawn_blocking(move || {
+        // Vidéo : petite vidéo MP4 à la taille du panneau, lue par le navigateur.
+        if let Some(meta) = video {
+            return crate::video::render_preview(&path, meta, &options, &caps).map(|b| ("video/mp4", b));
+        }
         let frames = render_file(&path, &options, &caps)?;
         if frames.len() > 1 {
             encode_gif(&frames).map(|b| ("image/gif", b))
@@ -199,7 +289,18 @@ pub async fn preview(State(app): State<App>, Path(id): Path<String>) -> ApiResul
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(([(header::CONTENT_TYPE, encoded.0), (header::CACHE_CONTROL, "no-store")], encoded.1).into_response())
+    {
+        let mut st = app.lock();
+        if st.preview_cache.len() >= PREVIEW_CACHE_SIZE {
+            st.preview_cache.clear();
+        }
+        st.preview_cache.insert(key, (encoded.0, Arc::new(encoded.1.clone())));
+    }
+    Ok(preview_response(encoded.0, encoded.1))
+}
+
+fn preview_response(content_type: &'static str, bytes: Vec<u8>) -> Response {
+    ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-store")], bytes).into_response()
 }
 
 // --- Temps réel ----------------------------------------------------------------

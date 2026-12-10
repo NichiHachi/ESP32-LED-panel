@@ -45,7 +45,9 @@ class DisplayRole {
     int value;        // Brightness : 0..63
   };
 
-  static constexpr size_t kPoolSize = 3;  // fenêtre serveur (2) + 1 en cours d'affichage
+  // Fenêtre du serveur (4 frames non confirmées, back/src/device_ws.rs) + 1 en
+  // cours d'affichage : 5 × 6 Ko = 30 Ko de RAM interne.
+  static constexpr size_t kPoolSize = 5;
   static constexpr uint32_t kIdleBlinkMs = 500;
 
   static void taskEntry(void* self);

@@ -26,12 +26,25 @@ pub struct RawFrame {
     pub delay_ms: u32,
 }
 
-/// Messages du serveur vers la session WebSocket d'un panneau.
+/// Vidéo à lire au fil de l'eau sur un panneau (copie stockée + réglages).
+#[derive(Clone, Debug)]
+pub struct VideoSpec {
+    pub path: PathBuf,
+    pub meta: crate::video::VideoMeta,
+    pub options: crate::models::RenderOptions,
+    pub caps: crate::models::Capabilities,
+}
+
+/// Messages du serveur vers la session WebSocket d'un panneau. `media` permet
+/// de garder la position de lecture quand seuls les réglages changent.
 #[derive(Debug)]
 pub enum Outgoing {
-    Frames(Vec<RawFrame>),
+    Frames { media: Option<String>, frames: Vec<RawFrame> },
+    Video { media: String, spec: VideoSpec },
     Brightness(u8),
     Paused(bool),
+    /// Aller à une position de l'animation (ms depuis le début de la boucle).
+    Seek(u64),
 }
 
 /// Session WebSocket d'un objet connecté (§4.3 `DeviceSession`).
@@ -53,6 +66,12 @@ impl Gallery {
             error!(path = %dir.display(), error = %e, "Impossible de créer le dossier des médias");
         }
         let items = read_json::<Vec<Media>>(&dir.join("index.json")).unwrap_or_default();
+        // Restes d'imports interrompus (arrêt du serveur pendant un envoi).
+        let upload_dir = dir.join(".upload");
+        let _ = fs::remove_dir_all(&upload_dir);
+        if let Err(e) = fs::create_dir_all(&upload_dir) {
+            error!(path = %upload_dir.display(), error = %e, "Impossible de créer le dossier d'import");
+        }
         Self { items, dir }
     }
 
@@ -68,8 +87,18 @@ impl Gallery {
         self.dir.join(&media.file)
     }
 
+    /// Dossier des imports en cours (fichiers temporaires).
+    pub fn upload_dir(&self) -> PathBuf {
+        self.dir.join(".upload")
+    }
+
     pub fn thumbnail_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.thumb.png"))
+    }
+
+    /// Bande son d'une vidéo (AAC), servie au site.
+    pub fn audio_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.audio.m4a"))
     }
 
     pub fn get(&self, id: &str) -> Option<&Media> {
@@ -100,6 +129,9 @@ pub struct AppState {
     pub brightness_log: Option<BrightnessLog>,
     /// Comptes utilisateurs et sessions de l'appli.
     pub auth: AuthStore,
+    /// Aperçus déjà encodés (clé : média + réglages + taille du panneau). Une
+    /// longue vidéo met plusieurs secondes à se ré-encoder en GIF.
+    pub preview_cache: HashMap<String, (&'static str, Arc<Vec<u8>>)>,
     next_connection_id: u64,
     state_path: PathBuf,
 }
@@ -127,6 +159,7 @@ impl AppState {
             brightness_seq: 0,
             brightness_log: None,
             auth: AuthStore::load(data_dir),
+            preview_cache: HashMap::new(),
             next_connection_id: 0,
             state_path,
         }

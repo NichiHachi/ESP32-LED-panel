@@ -35,6 +35,11 @@ async fn main() {
         warn!(dossier = %front.display(), "Appli web non compilée (npm run build dans front/) : seule l'API est servie");
     }
 
+    match esp_led_manager::video::tools_available() {
+        Ok(()) => info!("ffmpeg disponible : import des vidéos MP4 activé"),
+        Err(e) => warn!(error = %e, "Import des vidéos impossible : installez ffmpeg (winget install Gyan.FFmpeg) puis relancez"),
+    }
+
     // Le démon doit rester vivant pendant toute la durée du serveur.
     let _mdns = discovery::advertise(PORT);
 

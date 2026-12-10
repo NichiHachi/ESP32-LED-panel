@@ -166,7 +166,9 @@ pub fn encode_png(frame: &Frame) -> Result<Vec<u8>, String> {
 pub fn encode_gif(frames: &[Frame]) -> Result<Vec<u8>, String> {
     let mut output = Vec::new();
     {
-        let mut encoder = GifEncoder::new_with_speed(&mut output, 10);
+        // Quantification plus rapide pour les longues animations (vidéos).
+        let speed = if frames.len() > 300 { 20 } else { 10 };
+        let mut encoder = GifEncoder::new_with_speed(&mut output, speed);
         encoder.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
         for frame in frames {
             let rgba: RgbaImage = DynamicImage::ImageRgb8(to_rgb_image(frame)).to_rgba8();

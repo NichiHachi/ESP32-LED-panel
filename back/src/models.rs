@@ -237,6 +237,8 @@ pub struct Playback {
     pub started_at: DateTime<Utc>,
     /// Temps écoulé figé (ms) si la lecture est en pause.
     pub paused_at_ms: Option<u64>,
+    /// Durée d'une boucle de l'animation (ms) : sert à la barre de progression.
+    pub duration_ms: u64,
 }
 
 pub const MAX_HW_BRIGHTNESS: u8 = 63;
@@ -310,6 +312,10 @@ pub struct Media {
     pub animated: bool,
     pub frame_count: u32,
     pub created_at: DateTime<Utc>,
+    /// Vidéo : caractéristiques de la copie stockée (`file`, MP4 lu au fil de
+    /// l'eau). Absent pour une image ou un GIF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<crate::video::VideoMeta>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

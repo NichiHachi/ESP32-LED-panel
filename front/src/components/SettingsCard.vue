@@ -1,56 +1,75 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import RangeSlider from './RangeSlider.vue'
-import SegmentedControl from './SegmentedControl.vue'
-import ToggleSwitch from './ToggleSwitch.vue'
-import { COLOR_MODES, DEFAULT_OPTIONS, FIT_MODES, useAppStore } from '@/stores/app'
-import { hexToRgb, rgbToHex } from '@/format'
-import type { RenderOptions, Rotation } from '@/types'
+import { computed, ref } from "vue";
+import RangeSlider from "./RangeSlider.vue";
+import SegmentedControl from "./SegmentedControl.vue";
+import ToggleSwitch from "./ToggleSwitch.vue";
+import {
+  COLOR_MODES,
+  DEFAULT_OPTIONS,
+  FIT_MODES,
+  useAppStore,
+} from "@/stores/app";
+import { hexToRgb, rgbToHex } from "@/format";
+import type { RenderOptions, Rotation } from "@/types";
 
-const store = useAppStore()
-const advancedOpen = ref(true)
+const store = useAppStore();
+const advancedOpen = ref(true);
 
-const disabled = computed(() => !store.displayOnline)
-const options = computed<RenderOptions>(() => store.display?.options ?? DEFAULT_OPTIONS)
+const disabled = computed(() => !store.displayOnline);
+const options = computed<RenderOptions>(
+  () => store.display?.options ?? DEFAULT_OPTIONS,
+);
 
 /** v-model sur une option : lit l'état du store, écrit via updateOptions. */
 function option<K extends keyof RenderOptions>(key: K) {
   return computed<RenderOptions[K]>({
     get: () => options.value[key],
-    set: (value) => store.updateOptions({ [key]: value } as Partial<RenderOptions>),
-  })
+    set: (value) =>
+      store.updateOptions({ [key]: value } as Partial<RenderOptions>),
+  });
 }
 
-const colorMode = option('color_mode')
-const fitMode = option('fit_mode')
-const flipH = option('flip_horizontal')
-const flipV = option('flip_vertical')
-const contrast = option('contrast')
-const gamma = option('gamma')
-const rotation = option('rotation_deg')
+const colorMode = option("color_mode");
+const fitMode = option("fit_mode");
+const flipH = option("flip_horizontal");
+const flipV = option("flip_vertical");
+const contrast = option("contrast");
+const gamma = option("gamma");
+const rotation = option("rotation_deg");
 const background = computed({
   get: () => rgbToHex(options.value.background_color),
-  set: (hex: string) => store.updateOptions({ background_color: hexToRgb(hex) }),
-})
+  set: (hex: string) =>
+    store.updateOptions({ background_color: hexToRgb(hex) }),
+});
 
 const brightness = computed({
   get: () => Math.round(store.brightness * 100),
   set: (percent: number) => store.setBrightness(percent / 100),
-})
+});
 
 const rotations: { value: Rotation; label: string }[] = [
-  { value: 0, label: '0°' },
-  { value: 90, label: '90°' },
-  { value: 180, label: '180°' },
-  { value: 270, label: '270°' },
-]
+  { value: 0, label: "0°" },
+  { value: 90, label: "90°" },
+  { value: 180, label: "180°" },
+  { value: 270, label: "270°" },
+];
 </script>
 
 <template>
-  <section class="card settings-card" data-testid="settings-card" aria-labelledby="settings-title">
+  <section
+    class="card settings-card"
+    data-testid="settings-card"
+    aria-labelledby="settings-title"
+  >
     <div class="card-head">
       <h2 id="settings-title" class="card-title">Réglages d'affichage</h2>
-      <button type="button" class="link-btn" :disabled="disabled" data-testid="btn-reset" @click="store.resetOptions()">
+      <button
+        type="button"
+        class="link-btn"
+        :disabled="disabled"
+        data-testid="btn-reset"
+        @click="store.resetOptions()"
+      >
         ↺ Réinitialiser
       </button>
     </div>
@@ -58,7 +77,9 @@ const rotations: { value: Rotation; label: string }[] = [
     <div class="group">
       <div class="field-row">
         <span class="field-label">Luminosité</span>
-        <span class="field-value" data-testid="brightness-value">{{ brightness }} %</span>
+        <span class="field-value" data-testid="brightness-value"
+          >{{ brightness }} %</span
+        >
       </div>
       <RangeSlider
         v-model="brightness"
@@ -70,7 +91,6 @@ const rotations: { value: Rotation; label: string }[] = [
         :disabled="disabled"
         data-testid="brightness-slider"
       />
-      <p class="sync-note">Synchronisée avec le potentiomètre de la télécommande</p>
     </div>
 
     <div class="group">
@@ -104,8 +124,18 @@ const rotations: { value: Rotation; label: string }[] = [
     </div>
 
     <div class="toggles">
-      <ToggleSwitch v-model="flipH" label="Miroir horizontal" :disabled="disabled" data-testid="flip-h" />
-      <ToggleSwitch v-model="flipV" label="Miroir vertical" :disabled="disabled" data-testid="flip-v" />
+      <ToggleSwitch
+        v-model="flipH"
+        label="Miroir horizontal"
+        :disabled="disabled"
+        data-testid="flip-h"
+      />
+      <ToggleSwitch
+        v-model="flipV"
+        label="Miroir vertical"
+        :disabled="disabled"
+        data-testid="flip-v"
+      />
     </div>
 
     <div class="advanced">
@@ -116,7 +146,8 @@ const rotations: { value: Rotation; label: string }[] = [
         aria-controls="advanced-panel"
         @click="advancedOpen = !advancedOpen"
       >
-        <span class="chevron" :class="{ closed: !advancedOpen }">▾</span>&nbsp; Avancé
+        <span class="chevron" :class="{ closed: !advancedOpen }">▾</span>&nbsp;
+        Avancé
       </button>
 
       <div v-show="advancedOpen" id="advanced-panel" class="advanced-grid">
@@ -125,14 +156,28 @@ const rotations: { value: Rotation; label: string }[] = [
             <span class="mini-label">Contraste</span>
             <span class="mini-label">{{ contrast.toFixed(1) }}</span>
           </div>
-          <RangeSlider v-model="contrast" :min="0" :max="2" :step="0.1" label="Contraste" :disabled="disabled" />
+          <RangeSlider
+            v-model="contrast"
+            :min="0"
+            :max="2"
+            :step="0.1"
+            label="Contraste"
+            :disabled="disabled"
+          />
         </div>
         <div class="mini">
           <div class="field-row">
             <span class="mini-label">Gamma</span>
             <span class="mini-label">{{ gamma.toFixed(1) }}</span>
           </div>
-          <RangeSlider v-model="gamma" :min="0.2" :max="3" :step="0.1" label="Gamma" :disabled="disabled" />
+          <RangeSlider
+            v-model="gamma"
+            :min="0.2"
+            :max="3"
+            :step="0.1"
+            label="Gamma"
+            :disabled="disabled"
+          />
         </div>
         <div class="mini">
           <span class="mini-label">Rotation</span>
@@ -148,7 +193,13 @@ const rotations: { value: Rotation; label: string }[] = [
         <div class="mini">
           <span class="mini-label">Couleur de fond</span>
           <label class="color-field">
-            <input v-model="background" type="color" class="swatch" :disabled="disabled" aria-label="Couleur de fond" />
+            <input
+              v-model="background"
+              type="color"
+              class="swatch"
+              :disabled="disabled"
+              aria-label="Couleur de fond"
+            />
             <span class="color-hex">{{ background }}</span>
           </label>
         </div>

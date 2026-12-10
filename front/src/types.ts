@@ -55,6 +55,8 @@ export interface Playback {
   started_at: string
   /** Temps écoulé figé (ms) pendant une pause. */
   paused_at_ms: number | null
+  /** Durée d'une boucle de l'animation (ms). */
+  duration_ms: number
 }
 
 /** Horloge de lecture ramenée à l'heure locale du navigateur. */
@@ -62,6 +64,8 @@ export interface PlaybackClock {
   /** Date.now() locale correspondant au début de l'animation. */
   epochMs: number
   pausedAtMs: number | null
+  /** Durée d'une boucle (ms), 0 si inconnue. */
+  durationMs: number
 }
 
 export type RemoteAction =
@@ -96,6 +100,8 @@ export interface Media {
   animated: boolean
   frame_count: number
   created_at: string
+  /** Vidéo : copie stockée lue au fil de l'eau (absent pour une image ou un GIF). */
+  video?: { width: number; height: number; frame_count: number; audio?: boolean }
 }
 
 export type EventSource = 'remote' | 'app' | 'display'

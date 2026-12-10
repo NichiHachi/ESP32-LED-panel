@@ -480,41 +480,182 @@ async fn import_normalise_les_grands_medias() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn import_refuse_au_dela_de_50_mo() {
+async fn import_refuse_au_dela_de_400_mo() {
     let server = start().await;
-    let (status, _) = server.upload(&[("enorme.png", vec![0u8; 50 * 1024 * 1024 + 1])]).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Taille annoncée trop grande : refus immédiat, sans lire ni écrire le corps.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/media")
+        .header(header::AUTHORIZATION, format!("Bearer {}", server.token.as_deref().unwrap()))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, (2u64 * 1024 * 1024 * 1024).to_string())
+        .body(Body::from("x"))
+        .unwrap();
+    let response = server.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let (_, list) = server.json("GET", "/api/media", None).await;
     assert_eq!(list, json!([]));
+    // Aucun fichier temporaire laissé derrière.
+    let leftovers = std::fs::read_dir(server._dir.path().join("media").join(".upload")).unwrap().count();
+    assert_eq!(leftovers, 0);
 }
 
-/// Indice de frame d'après le rouge du pixel central (frames de test : rouge = i × 80).
-fn frame_index(frame: &[u8]) -> usize {
+/// ffmpeg disponible (sinon le test vidéo est ignoré).
+fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_video_mp4() {
+    if !ffmpeg_available() {
+        eprintln!("ffmpeg absent : test vidéo ignoré");
+        return;
+    }
+    let server = start().await;
+    // Vidéo de test : 2 s, 320×240, 30 images/s (mire générée par ffmpeg).
+    let mp4 = server._dir.path().join("mire.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30", "-t", "2", "-pix_fmt", "yuv420p"])
+        .arg(&mp4)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (status, added) = server.upload(&[("mire.mp4", std::fs::read(&mp4).unwrap())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    let media = &added[0];
+    assert_eq!(media["name"], "mire.mp4");
+    assert_eq!(media["animated"], true);
+    assert_eq!(media["frame_count"], 50, "2 s à 25 images/s");
+    assert_eq!(media["video"], json!({ "width": 128, "height": 96, "frame_count": 50, "audio": false }));
+    // Stockée en copie MP4 légère (et non en GIF).
+    assert!(media["file"].as_str().unwrap().ends_with(".mp4"));
+    let stored = std::fs::metadata(server._dir.path().join("media").join(media["file"].as_str().unwrap())).unwrap();
+    assert!(stored.len() < 2_000_000, "copie légère : {} octets", stored.len());
+
+    // Vidéo sans boîte « ftyp » (MKV) : reconnue à son extension, ou par le
+    // repli ffmpeg quand l'extension est inconnue.
+    let mkv = server._dir.path().join("mire.mkv");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=10", "-t", "1"])
+        .arg(&mkv)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let bytes = std::fs::read(&mkv).unwrap();
+    for name in ["clip.mkv", "clip.bin"] {
+        let (code, added) = server.upload(&[(name, bytes.clone())]).await;
+        assert_eq!(code, StatusCode::CREATED, "{name} : {added}");
+        assert_eq!(added[0]["frame_count"], 25, "{name} : 1 s à 25 images/s");
+    }
+
+    // Aperçu à la taille du panneau, servi depuis le cache au second appel.
+    let id = media["id"].as_str().unwrap();
+    let (code, first, ty) = server.call("GET", &format!("/api/media/{id}/preview"), None).await;
+    assert_eq!((code, ty.as_str()), (StatusCode::OK, "video/mp4"));
+    assert_eq!(&first[4..8], b"ftyp", "MP4 lisible par le navigateur");
+    let (_, second, _) = server.call("GET", &format!("/api/media/{id}/preview"), None).await;
+    assert_eq!(first, second);
+    // Pas de son dans la mire : pas de bande son.
+    let (code, _, _) = server.call("GET", &format!("/api/media/{id}/audio"), None).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_avec_son() {
+    if !ffmpeg_available() {
+        eprintln!("ffmpeg absent : test vidéo ignoré");
+        return;
+    }
+    let server = start().await;
+    // 2 s d'image + 2 s de son (440 Hz).
+    let mp4 = server._dir.path().join("son.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25", "-f", "lavfi", "-i", "sine=frequency=440"])
+        .args(["-t", "2", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .arg(&mp4)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (status, added) = server.upload(&[("son.mp4", std::fs::read(&mp4).unwrap())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    let media = &added[0];
+    assert_eq!(media["video"]["audio"], true);
+    assert_eq!(media["frame_count"], 50);
+    let id = media["id"].as_str().unwrap();
+    let audio_file = server._dir.path().join("media").join(format!("{id}.audio.m4a"));
+    assert!(audio_file.exists());
+
+    // Piste entière…
+    let (code, whole, ty) = server.call("GET", &format!("/api/media/{id}/audio"), None).await;
+    assert_eq!((code, ty.as_str()), (StatusCode::OK, "audio/mp4"));
+    assert_eq!(&whole[4..8], b"ftyp");
+    // … et lecture partielle (saut dans la piste).
+    let request = Request::builder()
+        .uri(format!("/api/media/{id}/audio"))
+        .header(header::AUTHORIZATION, format!("Bearer {}", server.token.as_deref().unwrap()))
+        .header(header::RANGE, "bytes=10-19")
+        .body(Body::empty())
+        .unwrap();
+    let response = server.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let part = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&part[..], &whole[10..20]);
+    // Protégée par la connexion.
+    let (code, _, _) = server.call_as(None, "GET", &format!("/api/media/{id}/audio"), None).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+
+    // Supprimée avec la vidéo.
+    let (code, _, _) = server.call("DELETE", &format!("/api/media/{id}"), None).await;
+    assert_eq!(code, StatusCode::NO_CONTENT);
+    assert!(!audio_file.exists());
+}
+
+/// Indice de frame d'après le rouge du pixel central (frames de test : rouge = i × step).
+fn frame_index(frame: &[u8], count: i32, step: i32) -> usize {
     let red = frame[(W * H / 2 + W / 2) * 3] as i32;
-    (0..4).min_by_key(|i| (i * 80 - red).abs()).unwrap() as usize
+    (0..count).min_by_key(|i| (i * step - red).abs()).unwrap() as usize
+}
+
+/// GIF de `frames` frames unies, rouge = i × `step`.
+fn gif_steps(frames: usize, step: u8, delay_ms: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = GifEncoder::new(&mut out);
+        for i in 0..frames {
+            let img = RgbaImage::from_pixel(8, 8, image::Rgba([i as u8 * step, 0, 0, 255]));
+            encoder
+                .encode_frame(image::Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1)))
+                .unwrap();
+        }
+    }
+    out
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lecture_pilotee_par_horloge_fenetre_et_rattrapage() {
     let server = start().await;
-    server.upload(&[("anim.gif", gif(4, 150))]).await;
+    // 6 frames de 100 ms (boucle de 600 ms), rouge = 0, 40, 80… : identifiables.
+    server.upload(&[("anim.gif", gif_steps(6, 40, 100))]).await;
     let (mut panel, _) = server.panel().await;
+    let index = |frame: &[u8]| frame_index(frame, 6, 40);
 
-    // Frame 0 tout de suite, frame 1 ~150 ms plus tard SANS attendre l'ACK.
-    assert_eq!(frame_index(&next_frame(&mut panel).await), 0);
+    // Les 4 premières frames partent au rythme du GIF SANS attendre d'ACK.
     let start = tokio::time::Instant::now();
-    assert_eq!(frame_index(&next_frame(&mut panel).await), 1);
-    assert!(start.elapsed() >= Duration::from_millis(100));
+    for expected in 0..4 {
+        assert_eq!(index(&next_frame(&mut panel).await), expected);
+    }
+    assert!(start.elapsed() >= Duration::from_millis(250), "frames envoyées trop tôt");
 
-    // Fenêtre pleine (2 frames non confirmées) : plus rien sans ACK.
-    assert!(timeout(Duration::from_millis(400), panel.next()).await.is_err(), "fenêtre de 2 frames dépassée");
+    // Fenêtre pleine (4 frames non confirmées) : plus rien sans ACK.
+    assert!(timeout(Duration::from_millis(400), panel.next()).await.is_err(), "fenêtre de 4 frames dépassée");
 
     // Rattrapage : après les ACK, la frame envoyée est celle de l'horloge
-    // (≥ 450 ms écoulées → frame 3 ou suivante), pas simplement la frame 2.
-    ack(&mut panel).await;
-    ack(&mut panel).await;
-    let caught_up = frame_index(&next_frame(&mut panel).await);
-    assert!(caught_up == 3 || caught_up == 0, "frame de l'horloge attendue, reçu {caught_up}");
+    // (≥ 700 ms écoulées → frame 1 à 3 de la boucle suivante), pas la frame 4.
+    for _ in 0..4 {
+        ack(&mut panel).await;
+    }
+    let caught_up = index(&next_frame(&mut panel).await);
+    assert!((1..=3).contains(&caught_up), "frame de l'horloge attendue, reçu {caught_up}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -684,4 +825,122 @@ async fn comptes_et_sessions_persistent() {
     assert_eq!(users.as_array().unwrap().len(), 2);
     let raw = std::fs::read_to_string(server._dir.path().join("users.json")).unwrap();
     assert!(!raw.contains("motdepasse") && raw.contains("$argon2"), "mots de passe hachés");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn barre_de_progression_seek() {
+    let server = start().await;
+    // 6 frames de 100 ms (rouge = 0, 40, 80…) : boucle de 600 ms.
+    server.upload(&[("anim.gif", gif_steps(6, 40, 100))]).await;
+    let mut app = server.ws("/ws/app").await;
+    let (mut panel, _) = server.panel().await;
+    let index = |frame: &[u8]| frame_index(frame, 6, 40);
+    assert_eq!(index(&next_frame(&mut panel).await), 0);
+    ack(&mut panel).await;
+
+    // La durée de la boucle est publiée pour la barre.
+    let state = wait_for(&mut app, |v| v["type"] == "display_state" && !v["display"]["playback"].is_null()).await;
+    assert_eq!(state["display"]["playback"]["duration_ms"], 600);
+
+    // Pause, puis saut à 350 ms : la frame 3 part tout de suite et la pause reste.
+    server.json("POST", "/api/display/command", Some(json!({ "action": "pause" }))).await;
+    let (code, _) = server.json("POST", "/api/display/seek", Some(json!({ "position_ms": 350 }))).await;
+    assert_eq!(code, StatusCode::NO_CONTENT);
+    let frame = loop {
+        let f = next_frame(&mut panel).await;
+        ack(&mut panel).await;
+        if index(&f) == 3 {
+            break f;
+        }
+    };
+    assert_eq!(index(&frame), 3);
+    let paused = wait_for(&mut app, |v| v["type"] == "display_state" && v["display"]["playback"]["paused_at_ms"] == 350).await;
+    assert_eq!(paused["display"]["paused"], true);
+
+    // Position au-delà de la durée : ramenée dans la boucle (650 → 50 ms, frame 0).
+    server.json("POST", "/api/display/seek", Some(json!({ "position_ms": 650 }))).await;
+    assert_eq!(index(&next_frame(&mut panel).await), 0);
+
+    // Panneau hors ligne : refus.
+    drop(panel);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (code, _) = server.json("POST", "/api/display/seek", Some(json!({ "position_ms": 0 }))).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+}
+
+/// Vidéo « rampe » : le rouge de la frame N vaut 5 × N (2 s, 25 images/s).
+fn ramp_video(dir: &std::path::Path) -> Vec<u8> {
+    let path = dir.join("rampe.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=64x32:r=25:d=2"])
+        .args(["-vf", "geq=r='5*N':g='0':b='0'", "-pix_fmt", "yuv444p", "-c:v", "libx264", "-crf", "0"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::read(path).unwrap()
+}
+
+/// Indice d'une frame de la rampe d'après le rouge du pixel central.
+fn ramp_index(frame: &[u8]) -> i64 {
+    (frame[(W * H / 2 + W / 2) * 3] as f64 / 5.0).round() as i64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_lue_au_fil_de_l_eau() {
+    if !ffmpeg_available() {
+        eprintln!("ffmpeg absent : test vidéo ignoré");
+        return;
+    }
+    let server = start().await;
+    let (status, added) = server.upload(&[("rampe.mp4", ramp_video(server._dir.path()))]).await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    assert_eq!(added[0]["frame_count"], 50);
+    let mut app = server.ws("/ws/app").await;
+    let (mut panel, _) = server.panel().await;
+
+    // Première frame tout de suite, puis lecture à 25 images/s (frames dans l'ordre).
+    let first = next_frame(&mut panel).await;
+    assert_eq!(first.len(), W * H * 3);
+    assert!(ramp_index(&first) <= 2, "début de la vidéo, reçu {}", ramp_index(&first));
+    ack(&mut panel).await;
+    let start = tokio::time::Instant::now();
+    let mut last = ramp_index(&first);
+    while start.elapsed() < Duration::from_millis(600) {
+        let frame = next_frame(&mut panel).await;
+        ack(&mut panel).await;
+        let index = ramp_index(&frame);
+        assert!(index >= last, "frames dans l'ordre : {index} après {last}");
+        last = index;
+    }
+    assert!((8..=25).contains(&last), "≈ 0,6 s → frame ~15, reçu {last}");
+
+    // Durée publiée pour la barre de progression.
+    let state = wait_for(&mut app, |v| v["type"] == "display_state" && !v["display"]["playback"].is_null()).await;
+    assert_eq!(state["display"]["playback"]["duration_ms"], 2000);
+
+    // Saut à 1,6 s : la frame 40 arrive rapidement.
+    server.json("POST", "/api/display/seek", Some(json!({ "position_ms": 1600 }))).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let frame = next_frame(&mut panel).await;
+        ack(&mut panel).await;
+        if (38..=46).contains(&ramp_index(&frame)) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "saut vidéo non appliqué");
+    }
+
+    // Changement de réglage : la lecture continue à la même position (pas de retour au début).
+    let (_, mut options) = server.json("GET", "/api/display/options", None).await;
+    options["flip_horizontal"] = json!(true);
+    server.json("PUT", "/api/display/options", Some(options)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        let frame = next_frame(&mut panel).await;
+        ack(&mut panel).await;
+        seen.push(ramp_index(&frame));
+    }
+    assert!(seen.iter().all(|&i| i >= 30 || i <= 8), "position conservée (fin de vidéo ou bouclage), reçu {seen:?}");
 }

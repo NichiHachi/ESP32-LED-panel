@@ -30,7 +30,7 @@ Le **serveur** (Rust/Axum, sur un PC local) est le cerveau du système :
 | Service | Description |
 |---|---|
 | État des objets | Panneau et télécommande en ligne / hors ligne, en temps réel. |
-| Gestion de la galerie | Import d'images, GIF ou ZIP (PNG, JPEG, GIF, WebP, 10 Mo max), suppression, vignettes. |
+| Gestion de la galerie | Import d'images, GIF, ZIP ou vidéos MP4 (PNG, JPEG, GIF, WebP, ZIP, MP4 ; 400 Mo max par fichier), suppression, vignettes. Les vidéos sont converties à l'import (ffmpeg) en une copie légère (côté ≤ 128 px, 25 images/s, une image clé par seconde), sans limite de durée, puis lues au fil de l'eau. La bande son éventuelle est extraite à part (AAC) et peut être jouée par l'appli web, en phase avec le panneau (option « Son » propre à chaque appareil). |
 | Affichage | Choisir un média de la galerie et l'envoyer sur le panneau. |
 | Contrôle à distance | Image précédente / suivante, luminosité, mode couleur, ajustement, miroirs. Ce sont les mêmes actions que la télécommande. |
 | Aperçu | Prévisualisation du rendu tel qu'il apparaît sur la matrice. |
@@ -168,7 +168,7 @@ Chaque firmware est découpé en tâches FreeRTOS qui communiquent par files de 
 ```mermaid
 flowchart LR
   WS(("Serveur")) -->|frame binaire| NET["net (cœur 0)"]
-  NET -->|tampon libre ← pool de 3| POOL[("Pool de tampons")]
+  NET -->|tampon libre ← pool de 5| POOL[("Pool de tampons")]
   NET -->|file d'affichage<br/>frame / luminosité| DISP["display (cœur 1)"]
   DISP -->|rend le tampon| POOL
   DISP -->|file des ACK| NET
@@ -235,6 +235,7 @@ classDiagram
     +bool animated
     +u32 frame_count
     +DateTime created_at
+    +VideoMeta? video
   }
   class DeviceSession {
     +Sender~Outgoing~ tx
@@ -280,7 +281,7 @@ Les messages texte en JSON servent au contrôle. Les messages binaires transport
 | télécommande → serveur | `hello` | `{"type":"hello","id":"remote-7F3A21","kind":"remote","fw":"1.0.0","caps":{"buttons":6,"pot":true}}` |
 | serveur → objet | `welcome` | `{"type":"welcome","brightness":40}` |
 | serveur → panneau | *(binaire)* | frame RGB888 |
-| panneau → serveur | `ack` | `{"type":"ack"}` : frame affichée, le serveur envoie la suivante (contrôle de flux existant) |
+| panneau → serveur | `ack` | `{"type":"ack"}` : frame affichée. Contrôle de flux : au plus 4 frames non confirmées (pool de 5 tampons côté panneau) |
 | serveur → panneau | `brightness` | `{"type":"brightness","value":40}` (0–63) |
 | télécommande → serveur | `input` | `{"type":"input","action":"next"}` |
 | télécommande → serveur | `input` (potentiomètre) | `{"type":"input","action":"brightness","value":0.62}` |
@@ -303,10 +304,12 @@ Actions de la télécommande : `prev`, `next`, `brightness`, `cycle_color_mode`,
 | `PUT` | `/api/display/brightness` | `{"value":0.62}` |
 | `POST` | `/api/display/play` | `{"media_id":"…"}` : afficher un média |
 | `POST` | `/api/display/command` | Mêmes actions que la télécommande (`next`, `prev`, `pause`…) |
+| `POST` | `/api/display/seek` | `{"position_ms": …}` : position dans l'animation affichée (barre de progression) ; une pause reste une pause |
 | `GET` / `POST` | `/api/media` | Liste / import (multipart) |
 | `DELETE` | `/api/media/{id}` | Supprimer |
 | `GET` | `/api/media/{id}/thumbnail` | Vignette |
-| `GET` | `/api/media/{id}/preview` | Rendu converti pour le panneau (PNG / GIF) |
+| `GET` | `/api/media/{id}/preview` | Rendu converti pour le panneau (PNG / GIF / MP4) |
+| `GET` | `/api/media/{id}/audio` | Bande son d'une vidéo (AAC, requêtes `Range` acceptées) ; `404` si la vidéo n'a pas de son |
 | `WS` | `/ws/app` | Événements poussés à l'appli : `device_online`, `device_offline`, `display_state`, `journal` |
 
 Toutes les routes, sauf `/api/auth/status`, `/setup`, `/login`, `/logout` et `/ws/device`, exigent une session : cookie `led_session` (`HttpOnly`, posé à la connexion, envoyé aussi par les images et `/ws/app`) ou en-tête `Authorization: Bearer <token>`. Sans session : `401`. Mots de passe hachés avec Argon2 dans `data/users.json`. Les objets (`/ws/device`) ne sont pas authentifiés : la sécurisation des échanges n'est pas exigée par le sujet. Chaque entrée du journal faite depuis l'appli porte le nom de l'utilisateur (`user`).

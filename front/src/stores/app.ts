@@ -60,6 +60,8 @@ export const useAppStore = defineStore('app', () => {
   const loaded = ref(false)
   const error = ref<string | null>(null)
   const uploading = ref(false)
+  /** Progression de l'envoi en cours (0..1), null hors envoi. */
+  const uploadProgress = ref<number | null>(null)
 
   let socket: WebSocket | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
@@ -108,8 +110,14 @@ export const useAppStore = defineStore('app', () => {
     const epochMs = Date.parse(playback.started_at) - offset
     const prev = playbackClock.value
     // Ignore les variations de quelques ms dues à la latence de chaque message.
-    if (prev && prev.pausedAtMs === playback.paused_at_ms && Math.abs(prev.epochMs - epochMs) < 40) return
-    playbackClock.value = { epochMs, pausedAtMs: playback.paused_at_ms }
+    if (
+      prev &&
+      prev.pausedAtMs === playback.paused_at_ms &&
+      prev.durationMs === playback.duration_ms &&
+      Math.abs(prev.epochMs - epochMs) < 40
+    )
+      return
+    playbackClock.value = { epochMs, pausedAtMs: playback.paused_at_ms, durationMs: playback.duration_ms }
   }
 
   /** État du panneau reçu du serveur (REST ou /ws/app). */
@@ -210,6 +218,21 @@ export const useAppStore = defineStore('app', () => {
 
   const command = (action: DisplayCommand) => run(() => api.command(action))
 
+  /**
+   * Barre de progression : déplace tout de suite l'aperçu (horloge locale),
+   * puis le panneau. `send` à faux pour un simple aperçu pendant le glissé.
+   */
+  function seek(positionMs: number, send = true) {
+    const clock = playbackClock.value
+    if (clock) {
+      playbackClock.value =
+        clock.pausedAtMs !== null
+          ? { ...clock, pausedAtMs: positionMs }
+          : { ...clock, epochMs: Date.now() - positionMs }
+    }
+    if (send) void run(() => api.seek(positionMs))
+  }
+
   const togglePause = () => command(display.value?.paused ? 'resume' : 'pause')
 
   const sendBrightness = debounce((value: number) => void run(() => api.setBrightness(value)), 120)
@@ -236,11 +259,13 @@ export const useAppStore = defineStore('app', () => {
     run(async () => {
       if (!files.length) return
       uploading.value = true
+      uploadProgress.value = 0
       try {
-        await api.upload(files)
+        await api.upload(files, (ratio) => (uploadProgress.value = ratio))
         await refreshMedia()
       } finally {
         uploading.value = false
+        uploadProgress.value = null
       }
     })
 
@@ -277,6 +302,7 @@ export const useAppStore = defineStore('app', () => {
     loaded,
     error,
     uploading,
+    uploadProgress,
     displayOnline,
     remoteOnline,
     brightness,
@@ -288,6 +314,7 @@ export const useAppStore = defineStore('app', () => {
     init,
     play,
     command,
+    seek,
     togglePause,
     setBrightness,
     updateOptions,

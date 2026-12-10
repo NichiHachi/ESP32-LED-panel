@@ -14,7 +14,7 @@ use axum::{
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 use tokio::{
     sync::mpsc,
     time::{interval_at, sleep_until, Instant},
@@ -27,7 +27,9 @@ use crate::{
         Capabilities, DeviceKind, Display, EventKind, Playback, RenderOptions, Remote, RemoteAction, Who,
         DEFAULT_HW_BRIGHTNESS,
     },
-    state::{App, DeviceSession, Outgoing, RawFrame},
+    feed::VideoFeed,
+    state::{App, DeviceSession, Outgoing, RawFrame, VideoSpec},
+    video::VIDEO_FRAME_MS,
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -175,18 +177,34 @@ fn unregister(app: &App, kind: DeviceKind, id: &str, connection_id: u64) {
     st.save();
 }
 
-/// Frames non confirmées autorisées : l'aller-retour Wi-Fi ne ralentit plus la
-/// lecture, sans jamais saturer l'ESP.
-const WINDOW: usize = 2;
+/// Frames non confirmées autorisées. Débit maximal ≈ WINDOW / aller-retour :
+/// avec 4 frames et 150 ms d'aller-retour (partage de connexion), ~26 fps.
+/// Le panneau dispose d'un pool de WINDOW + 1 tampons (DisplayRole.h).
+const WINDOW: usize = 4;
+
+/// Saut maximal rattrapé en lisant la vidéo (au-delà : ffmpeg repart à la bonne
+/// position, grâce à une image clé par seconde).
+const VIDEO_RESYNC_FRAMES: u32 = 50;
+/// Frames vidéo gardées d'avance par le lecteur (en plus du canal du flux).
+const VIDEO_AHEAD: usize = 6;
+
+/// Origine des frames : en mémoire (images, GIF) ou flux vidéo.
+enum Source {
+    Frames { frames: Vec<RawFrame>, offsets: Vec<u64> },
+    Video { spec: VideoSpec, feed: Option<VideoFeed>, buffer: VecDeque<(u32, RawFrame)>, next_expected: u32 },
+}
 
 /// Lecture pilotée par l'horloge : la frame envoyée est toujours celle qui doit
 /// être affichée maintenant (temps écoulé depuis le début, modulo la durée
 /// totale). Un panneau en retard saute des frames au lieu de dériver, et l'appli
 /// affiche la même frame au même moment grâce à `Playback`.
 struct Player {
-    frames: Vec<RawFrame>,
-    /// Instant de début de chaque frame dans la boucle (ms).
-    offsets: Vec<u64>,
+    source: Option<Source>,
+    /// Média lu : un simple changement de réglages garde la position.
+    media: Option<String>,
+    /// Vidéo qui démarre : l'horloge part à l'arrivée de la première frame
+    /// (sinon le temps de lancement de ffmpeg ferait sauter le début).
+    start_on_first_frame: bool,
     total_ms: u64,
     epoch: Instant,
     paused_at: Option<u64>,
@@ -201,8 +219,9 @@ struct Player {
 impl Player {
     fn new() -> Self {
         Self {
-            frames: Vec::new(),
-            offsets: Vec::new(),
+            source: None,
+            media: None,
+            start_on_first_frame: false,
             total_ms: 0,
             epoch: Instant::now(),
             paused_at: None,
@@ -214,19 +233,44 @@ impl Player {
         }
     }
 
-    fn load(&mut self, frames: Vec<RawFrame>, paused: bool) {
+    fn frame_count(&self) -> usize {
+        match &self.source {
+            Some(Source::Frames { frames, .. }) => frames.len(),
+            Some(Source::Video { spec, .. }) => spec.meta.frame_count as usize,
+            None => 0,
+        }
+    }
+
+    /// Nouvelle source. Même média et même durée : on garde l'horloge (seuls
+    /// les réglages ont changé) ; sinon la lecture repart du début.
+    fn set_source(&mut self, media: Option<String>, source: Source, total_ms: u64, paused: bool) {
+        let keep_clock = media.is_some() && media == self.media && total_ms == self.total_ms;
+        self.start_on_first_frame = !keep_clock && matches!(source, Source::Video { .. });
+        self.source = Some(source);
+        self.media = media;
+        self.total_ms = total_ms;
+        if !keep_clock {
+            self.epoch = Instant::now();
+            self.paused_at = paused.then_some(0);
+        }
+        self.last_sent = None;
+    }
+
+    fn load_frames(&mut self, media: Option<String>, frames: Vec<RawFrame>, paused: bool) {
         let mut offsets = Vec::with_capacity(frames.len());
         let mut total = 0u64;
         for frame in &frames {
             offsets.push(total);
             total += frame.delay_ms.max(1) as u64;
         }
-        self.frames = frames;
-        self.offsets = offsets;
-        self.total_ms = total;
-        self.epoch = Instant::now();
-        self.paused_at = paused.then_some(0);
-        self.last_sent = None;
+        self.set_source(media, Source::Frames { frames, offsets }, total, paused);
+    }
+
+    fn load_video(&mut self, media: String, spec: VideoSpec, paused: bool) {
+        let total = spec.meta.duration_ms();
+        // Le flux démarre à la première demande, à la position de l'horloge.
+        let source = Source::Video { spec, feed: None, buffer: VecDeque::new(), next_expected: 0 };
+        self.set_source(Some(media), source, total, paused);
     }
 
     fn elapsed_ms(&self, now: Instant) -> u64 {
@@ -236,17 +280,87 @@ impl Player {
 
     /// Frame à afficher et temps restant avant la suivante (None : image fixe).
     fn frame_at(&self, elapsed: u64) -> (usize, Option<u64>) {
-        if self.frames.len() <= 1 || self.total_ms == 0 {
+        if self.frame_count() <= 1 || self.total_ms == 0 {
             return (0, None);
         }
         let t = elapsed % self.total_ms;
-        let index = self.offsets.partition_point(|&o| o <= t) - 1;
-        let end = self.offsets.get(index + 1).copied().unwrap_or(self.total_ms);
-        (index, Some(end - t))
+        match &self.source {
+            Some(Source::Frames { offsets, .. }) => {
+                let index = offsets.partition_point(|&o| o <= t) - 1;
+                let end = offsets.get(index + 1).copied().unwrap_or(self.total_ms);
+                (index, Some(end - t))
+            }
+            _ => {
+                let frame_ms = VIDEO_FRAME_MS as u64;
+                ((t / frame_ms) as usize, Some(frame_ms - t % frame_ms))
+            }
+        }
+    }
+
+    /// Octets de la frame `index`, ou None si le flux vidéo ne l'a pas encore
+    /// produite (il est relancé à la bonne position si besoin).
+    fn take_frame(&mut self, index: usize) -> Option<Vec<u8>> {
+        match self.source.as_mut()? {
+            Source::Frames { frames, .. } => frames.get(index).map(|f| f.bytes.clone()),
+            Source::Video { spec, feed, buffer, next_expected } => {
+                let count = spec.meta.frame_count;
+                let target = index as u32;
+                // Retard de `from` sur la cible, dans la boucle.
+                let behind = |from: u32| (target + count - from) % count;
+                while let Some((front, _)) = buffer.front() {
+                    let lag = behind(*front);
+                    if lag == 0 {
+                        return buffer.pop_front().map(|(_, frame)| frame.bytes);
+                    }
+                    if lag > VIDEO_RESYNC_FRAMES {
+                        break; // cible en arrière ou trop loin : relance
+                    }
+                    buffer.pop_front(); // frame dépassée : on la saute
+                }
+                if feed.is_none() || !buffer.is_empty() || behind(*next_expected) > VIDEO_RESYNC_FRAMES {
+                    *feed = Some(crate::feed::spawn(spec.clone(), target));
+                    buffer.clear();
+                    *next_expected = target;
+                }
+                None
+            }
+        }
+    }
+
+    /// Le lecteur attend des frames du flux vidéo.
+    fn wants_video(&self) -> bool {
+        matches!(&self.source, Some(Source::Video { feed: Some(_), buffer, .. }) if buffer.len() < VIDEO_AHEAD)
+    }
+
+    fn video_feed(&mut self) -> Option<&mut VideoFeed> {
+        match &mut self.source {
+            Some(Source::Video { feed, .. }) => feed.as_mut(),
+            _ => None,
+        }
+    }
+
+    /// Range une frame du flux. Renvoie vrai si l'horloge vient de démarrer
+    /// (première frame d'une nouvelle vidéo) : il faut republier `Playback`.
+    fn push_video(&mut self, received: Option<(u32, RawFrame)>) -> bool {
+        let Some(Source::Video { feed, buffer, next_expected, spec }) = &mut self.source else {
+            return false;
+        };
+        let Some((index, frame)) = received else {
+            *feed = None; // flux terminé ou en erreur : relancé à la demande
+            return false;
+        };
+        *next_expected = (index + 1) % spec.meta.frame_count;
+        buffer.push_back((index, frame));
+        if self.start_on_first_frame {
+            self.start_on_first_frame = false;
+            self.epoch = Instant::now();
+            return true;
+        }
+        false
     }
 
     fn schedule(&mut self, now: Instant) {
-        if self.frames.is_empty() {
+        if self.source.is_none() {
             self.next_due = None;
             return;
         }
@@ -277,18 +391,35 @@ impl Player {
         Playback {
             started_at: Utc::now() - chrono::Duration::from_std(elapsed).unwrap_or_default(),
             paused_at_ms: self.paused_at,
+            duration_ms: self.total_ms,
+        }
+    }
+
+    /// Place la lecture à `position` ms de la boucle ; une pause reste une pause.
+    fn seek(&mut self, now: Instant, position: u64) {
+        if self.total_ms == 0 {
+            return;
+        }
+        let position = position % self.total_ms;
+        match self.paused_at {
+            Some(_) => self.paused_at = Some(position),
+            None => self.epoch = now - Duration::from_millis(position),
         }
     }
 }
 
-async fn send_frame(socket: &mut WebSocket, player: &mut Player, index: usize) -> Result<(), axum::Error> {
-    let frame = &player.frames[index];
-    debug!(frame = index + 1, total = player.frames.len(), bytes = frame.bytes.len(), "Envoi de frame");
-    socket.send(Message::Binary(frame.bytes.clone().into())).await?;
+/// Envoie la frame `index` si elle est disponible. Ok(false) : frame vidéo pas
+/// encore prête (le lecteur réessaiera à l'arrivée de la prochaine).
+async fn send_frame(socket: &mut WebSocket, player: &mut Player, index: usize) -> Result<bool, axum::Error> {
+    let Some(bytes) = player.take_frame(index) else {
+        return Ok(false);
+    };
+    debug!(frame = index + 1, total = player.frame_count(), bytes = bytes.len(), "Envoi de frame");
+    socket.send(Message::Binary(bytes.into())).await?;
     player.last_sent = Some(index);
     player.in_flight += 1;
     player.waiting_since.get_or_insert_with(Instant::now);
-    Ok(())
+    Ok(true)
 }
 
 async fn send_json(socket: &mut WebSocket, value: Value) -> Result<(), axum::Error> {
@@ -369,12 +500,25 @@ async fn display_loop(socket: &mut WebSocket, rx: &mut mpsc::Receiver<Outgoing>,
                 let now = Instant::now();
                 let (index, _) = player.frame_at(player.elapsed_ms(now));
                 if Some(index) != player.last_sent {
-                    if let Err(e) = send_frame(socket, &mut player, index).await {
-                        info!(error = %e, "Envoi de frame impossible");
-                        return;
+                    match send_frame(socket, &mut player, index).await {
+                        Ok(true) => player.schedule(now),
+                        // Frame vidéo pas encore prête : on attend le flux.
+                        Ok(false) => player.next_due = None,
+                        Err(e) => {
+                            info!(error = %e, "Envoi de frame impossible");
+                            return;
+                        }
                     }
+                } else {
+                    player.schedule(now);
                 }
-                player.schedule(now);
+            }
+
+            received = async { player.video_feed().expect("flux vidéo").rx.recv().await }, if player.wants_video() => {
+                if player.push_video(received) {
+                    publish_playback(app, id, Some(player.playback()));
+                }
+                player.schedule(Instant::now());
             }
 
             outgoing = rx.recv() => {
@@ -383,9 +527,14 @@ async fn display_loop(socket: &mut WebSocket, rx: &mut mpsc::Receiver<Outgoing>,
                     return;
                 };
                 match outgoing {
-                    Outgoing::Frames(frames) if frames.is_empty() => {}
-                    Outgoing::Frames(frames) => {
-                        player.load(frames, paused);
+                    Outgoing::Frames { frames, .. } if frames.is_empty() => {}
+                    Outgoing::Frames { media, frames } => {
+                        player.load_frames(media, frames, paused);
+                        player.schedule(Instant::now());
+                        publish_playback(app, id, Some(player.playback()));
+                    }
+                    Outgoing::Video { media, spec } => {
+                        player.load_video(media, spec, paused);
                         player.schedule(Instant::now());
                         publish_playback(app, id, Some(player.playback()));
                     }
@@ -403,7 +552,15 @@ async fn display_loop(socket: &mut WebSocket, rx: &mut mpsc::Receiver<Outgoing>,
                             player.resume(now);
                         }
                         player.schedule(now);
-                        if !player.frames.is_empty() {
+                        if player.source.is_some() {
+                            publish_playback(app, id, Some(player.playback()));
+                        }
+                    }
+                    Outgoing::Seek(position) => {
+                        if player.frame_count() > 1 {
+                            let now = Instant::now();
+                            player.seek(now, position);
+                            player.schedule(now); // la frame de la nouvelle position part aussitôt
                             publish_playback(app, id, Some(player.playback()));
                         }
                     }

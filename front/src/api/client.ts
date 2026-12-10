@@ -60,15 +60,35 @@ export const api = {
   setBrightness: (value: number) => request<void>('/display/brightness', json('PUT', { value })),
   play: (mediaId: string) => request<void>('/display/play', json('POST', { media_id: mediaId })),
   command: (action: DisplayCommand) => request<void>('/display/command', json('POST', { action })),
+  /** Position dans l'animation affichée (ms depuis le début de la boucle). */
+  seek: (positionMs: number) => request<void>('/display/seek', json('POST', { position_ms: Math.round(positionMs) })),
 
   media: () => request<Media[]>('/media'),
-  upload: (files: File[]) => {
-    const data = new FormData()
-    for (const file of files) data.append('image', file, file.name)
-    return request<Media[]>('/media', { method: 'POST', body: data })
-  },
+  /**
+   * Import (jusqu'à 400 Mo par fichier). XMLHttpRequest plutôt que fetch pour
+   * suivre la progression de l'envoi : `onProgress` reçoit 0..1.
+   */
+  upload: (files: File[], onProgress?: (ratio: number) => void) =>
+    new Promise<Media[]>((resolve, reject) => {
+      const data = new FormData()
+      for (const file of files) data.append('image', file, file.name)
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', `${BASE}/media`)
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) onProgress?.(e.loaded / e.total)
+      }
+      xhr.onload = () => {
+        if (xhr.status === 401) onUnauthorized?.()
+        if (xhr.status >= 200 && xhr.status < 300) resolve(JSON.parse(xhr.responseText) as Media[])
+        else reject(new ApiError(xhr.status, xhr.responseText || `Erreur ${xhr.status}`))
+      }
+      xhr.onerror = () => reject(new ApiError(0, 'Envoi interrompu : serveur injoignable.'))
+      xhr.send(data)
+    }),
   deleteMedia: (id: string) => request<void>(`/media/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   thumbnailUrl: (id: string) => `${BASE}/media/${encodeURIComponent(id)}/thumbnail`,
+  /** Bande son d'une vidéo (AAC), lue en phase avec le panneau. */
+  audioUrl: (id: string) => `${BASE}/media/${encodeURIComponent(id)}/audio`,
   /** Rendu converti pour le panneau : PNG (image fixe) ou GIF animé. */
   previewUrl: (id: string, version: string) =>
     `${BASE}/media/${encodeURIComponent(id)}/preview?v=${encodeURIComponent(version)}`,

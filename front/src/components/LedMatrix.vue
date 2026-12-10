@@ -3,7 +3,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { PlaybackClock } from '@/types'
 
 const props = defineProps<{
-  /** Aperçu converti par le serveur : PNG (image fixe) ou GIF animé. */
+  /** Aperçu converti par le serveur : PNG (image fixe), GIF ou MP4 (vidéo). */
   src: string | null
   /** Taille de la matrice quand aucun aperçu n'est disponible */
   width: number
@@ -44,6 +44,99 @@ let frameIndex = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 let observer: ResizeObserver | undefined
 let decodeToken = 0
+
+// Vidéo : lue par un élément <video> calé sur l'horloge du panneau ; chaque
+// image est recopiée en LED (~30 fois par seconde).
+let video: HTMLVideoElement | null = null
+let videoUrl: string | null = null
+let videoPixels: Uint8ClampedArray | null = null
+let videoLoop = 0
+let lastVideoDraw = 0
+const VIDEO_DRAW_MS = 33
+/** Écart toléré avant de recaler la vidéo sur l'horloge (lecture). */
+const VIDEO_DRIFT_MS = 250
+
+function stopVideo() {
+  cancelAnimationFrame(videoLoop)
+  if (video) {
+    video.pause()
+    video.removeAttribute('src')
+    video.load()
+  }
+  if (videoUrl) URL.revokeObjectURL(videoUrl)
+  video = null
+  videoUrl = null
+  videoPixels = null
+}
+
+async function setupVideo(blob: Blob, token: number) {
+  const url = URL.createObjectURL(blob)
+  const el = document.createElement('video')
+  el.muted = true
+  el.playsInline = true
+  el.loop = true
+  el.preload = 'auto'
+  el.src = url
+  try {
+    await new Promise<void>((resolve, reject) => {
+      el.addEventListener('loadeddata', () => resolve(), { once: true })
+      el.addEventListener('error', () => reject(new Error('vidéo illisible')), { once: true })
+    })
+  } catch (e) {
+    URL.revokeObjectURL(url)
+    throw e
+  }
+  if (token !== decodeToken) {
+    URL.revokeObjectURL(url)
+    return
+  }
+  video = el
+  videoUrl = url
+  frames = []
+  cols = el.videoWidth || props.width
+  rows = el.videoHeight || props.height
+  totalMs = (el.duration || 0) * 1000
+  localEpoch = Date.now()
+  runVideo()
+}
+
+/** Cale la vidéo sur l'horloge : figée sur la position en pause, recalée si elle dérive. */
+function syncVideo(el: HTMLVideoElement) {
+  const duration = props.clock?.durationMs || (el.duration || 0) * 1000
+  const elapsed = elapsedMs()
+  if (elapsed === null || duration <= 0) {
+    el.pause()
+    return
+  }
+  const target = ((elapsed % duration) + duration) % duration
+  const current = el.currentTime * 1000
+  const frozen = props.clock ? props.clock.pausedAtMs !== null : false
+  if (frozen) {
+    if (!el.paused) el.pause()
+    if (Math.abs(current - target) > 20) el.currentTime = target / 1000
+    return
+  }
+  if (el.paused) void el.play().catch(() => {})
+  let drift = target - current
+  if (drift > duration / 2) drift -= duration
+  if (drift < -duration / 2) drift += duration
+  if (Math.abs(drift) > VIDEO_DRIFT_MS) el.currentTime = target / 1000
+}
+
+function runVideo() {
+  const el = video
+  if (!el) return
+  const now = performance.now()
+  if (now - lastVideoDraw >= VIDEO_DRAW_MS) {
+    lastVideoDraw = now
+    syncVideo(el)
+    if (el.readyState >= 2) {
+      videoPixels = pixelsOf(el, cols, rows)
+      draw()
+    }
+  }
+  videoLoop = requestAnimationFrame(runVideo)
+}
 
 function pixelsOf(source: CanvasImageSource, w: number, h: number): Uint8ClampedArray {
   const off = document.createElement('canvas')
@@ -87,6 +180,7 @@ async function decodeStill(blob: Blob) {
 async function loadPreview(src: string | null) {
   const token = ++decodeToken
   clearTimeout(timer)
+  stopVideo()
   if (!src) {
     frames = []
     cols = props.width
@@ -98,6 +192,11 @@ async function loadPreview(src: string | null) {
     const response = await fetch(src)
     if (!response.ok) throw new Error(`aperçu ${response.status}`)
     const blob = await response.blob()
+    if (token !== decodeToken) return
+    if (blob.type.startsWith('video/')) {
+      await setupVideo(blob, token)
+      return
+    }
     const Decoder = (window as unknown as { ImageDecoder?: ImageDecoderCtor }).ImageDecoder
     const decoded = blob.type === 'image/gif' && Decoder ? await decodeAnimated(blob, Decoder) : await decodeStill(blob)
     if (token !== decodeToken) return
@@ -138,6 +237,7 @@ function frameAt(elapsed: number): [number, number] {
 
 function play() {
   clearTimeout(timer)
+  if (video) return // la boucle vidéo suit l'horloge d'elle-même
   if (frames.length < 2 || totalMs === 0) {
     frameIndex = 0
     draw()
@@ -173,7 +273,7 @@ function draw() {
   const pw = cssWidth / cols
   const ph = cssHeight / rows
   const radius = Math.min(pw, ph) * 0.42
-  const pixels = frames[frameIndex]?.pixels
+  const pixels = video ? videoPixels : frames[frameIndex]?.pixels
   // La luminosité matérielle assombrit les LED ; on garde un minimum visible.
   const gain = props.online ? 0.25 + 0.75 * Math.min(Math.max(props.brightness, 0), 1) : 0.35
 
@@ -216,6 +316,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   clearTimeout(timer)
+  stopVideo()
   observer?.disconnect()
   decodeToken++
 })

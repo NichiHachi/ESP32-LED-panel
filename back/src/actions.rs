@@ -73,11 +73,19 @@ pub fn schedule_render(app: &App, st: &mut AppState) {
     };
     let caps = display.caps.clone();
     let options = display.options.clone();
-    let media_path = display
-        .current_media
-        .as_deref()
-        .and_then(|id| st.gallery.get(id))
-        .map(|m| st.gallery.file_path(m));
+    let media = display.current_media.as_deref().and_then(|id| st.gallery.get(id));
+    let media_id = media.map(|m| m.id.clone());
+    let media_path = media.map(|m| st.gallery.file_path(m));
+
+    // Vidéo : rien à convertir d'avance, le panneau la lit au fil de l'eau.
+    if let (Some(meta), Some(path), Some(id)) = (media.and_then(|m| m.video), media_path.clone(), media_id.clone()) {
+        let spec = crate::state::VideoSpec { path, meta, options, caps };
+        tokio::spawn(async move {
+            let _ = tx.send(Outgoing::Video { media: id, spec }).await;
+        });
+        return;
+    }
+
     let app = app.clone();
     tokio::spawn(async move {
         let frames = match media_path {
@@ -101,7 +109,7 @@ pub fn schedule_render(app: &App, st: &mut AppState) {
             debug!("Rendu obsolète ignoré");
             return;
         }
-        let _ = tx.send(Outgoing::Frames(frames)).await;
+        let _ = tx.send(Outgoing::Frames { media: media_id, frames }).await;
     });
 }
 
@@ -274,6 +282,20 @@ pub fn set_brightness(app: &App, value: f32, who: &Who, action: Option<RemoteAct
             app.journal(&mut st, &log.who, EventKind::Action, message, log.action);
         }
     });
+    Ok(())
+}
+
+/// `POST /api/display/seek` : position dans l'animation affichée (barre de
+/// progression). Pas d'entrée de journal : la barre en envoie plusieurs par geste.
+pub fn seek(app: &App, position_ms: u64) -> ActionResult {
+    let st = app.lock();
+    let Some(display) = st.display.as_ref() else {
+        return Err(ApiError::no_display());
+    };
+    if !display.online {
+        return Err(ApiError(StatusCode::CONFLICT, "Panneau hors ligne.".into()));
+    }
+    send_to_display(&st, Outgoing::Seek(position_ms));
     Ok(())
 }
 

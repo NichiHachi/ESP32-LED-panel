@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { api } from '@/api/client'
+import { isVideo } from '@/format'
 import type { Media } from '@/types'
 
 defineProps<{ media: Media; active: boolean; disabled?: boolean; size?: number }>()
@@ -19,7 +20,7 @@ defineEmits<{ select: [] }>()
     >
       <img :src="api.thumbnailUrl(media.id)" alt="" draggable="false" />
       <span v-if="active" class="badge badge-live">À L'ÉCRAN</span>
-      <span v-if="media.animated" class="badge badge-gif">GIF</span>
+      <span v-if="media.animated" class="badge badge-gif">{{ isVideo(media) ? 'MP4' : 'GIF' }}</span>
     </button>
     <figcaption class="name" :class="{ 'is-active': active }" :title="media.name">{{ media.name }}</figcaption>
     <slot />

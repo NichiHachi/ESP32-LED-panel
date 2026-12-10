@@ -3,12 +3,14 @@ pub mod api;
 pub mod auth;
 pub mod device_ws;
 pub mod discovery;
+pub mod feed;
 pub mod gallery;
 pub mod media;
 pub mod models;
 pub mod processing;
 pub mod render;
 pub mod state;
+pub mod video;
 
 use axum::{
     middleware,
@@ -39,10 +41,12 @@ pub fn router(app: App) -> Router {
         .route("/api/display/brightness", put(api::put_brightness))
         .route("/api/display/play", post(api::play))
         .route("/api/display/command", post(api::command))
+        .route("/api/display/seek", post(api::seek))
         .route("/api/media", get(api::list_media).post(api::upload_media))
         .route("/api/media/{id}", delete(api::delete_media))
         .route("/api/media/{id}/thumbnail", get(api::thumbnail))
         .route("/api/media/{id}/preview", get(api::preview))
+        .route("/api/media/{id}/audio", get(api::audio))
         .route("/ws/app", get(api::app_socket))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require_auth));
 

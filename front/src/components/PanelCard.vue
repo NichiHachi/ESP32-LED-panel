@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import LedMatrix from './LedMatrix.vue'
+import SeekBar from './SeekBar.vue'
+import VideoSound from './VideoSound.vue'
 import { useAppStore } from '@/stores/app'
 import { mediaSummary } from '@/format'
 
@@ -11,6 +13,9 @@ const meta = computed(() =>
   caps.value ? `${caps.value.width} × ${caps.value.height} · ${caps.value.driver} · ${caps.value.max_fps} Hz` : '',
 )
 const disabled = computed(() => !store.displayOnline)
+const showSeek = computed(
+  () => store.displayOnline && !!store.currentMedia?.animated && (store.playbackClock?.durationMs ?? 0) > 0,
+)
 const hasMedia = computed(() => store.media.length > 0)
 </script>
 
@@ -32,6 +37,11 @@ const hasMedia = computed(() => store.media.length > 0)
         :online="store.displayOnline"
       />
     </div>
+
+    <!-- Barre de progression : animations (GIF, MP4) sur un panneau en ligne. -->
+    <SeekBar v-if="showSeek" />
+    <!-- Son de la vidéo, joué par le navigateur (vidéo avec bande son uniquement). -->
+    <VideoSound />
 
     <div class="now-playing">
       <div class="media-info">

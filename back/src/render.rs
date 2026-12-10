@@ -9,9 +9,9 @@ use crate::{
     state::RawFrame,
 };
 
-/// Convertit un média : redimensionnement, réglages, puis rotation.
-pub fn render_bytes(bytes: &[u8], options: &RenderOptions, caps: &Capabilities) -> Result<Vec<Frame>, String> {
-    let animation = decode_image(bytes)?;
+/// Convertit une frame RGB24 brute (`width × height × 3` octets) pour le
+/// panneau : redimensionnement, réglages, puis rotation.
+pub fn render_raw(raw: &[u8], width: usize, height: usize, options: &RenderOptions, caps: &Capabilities) -> Frame {
     // Une rotation de 90°/270° échange largeur et hauteur : on cadre l'image sur
     // la géométrie tournée pour retomber exactement sur la taille du panneau.
     let rotated = matches!(options.rotation_deg, 90 | 270);
@@ -26,16 +26,18 @@ pub fn render_bytes(bytes: &[u8], options: &RenderOptions, caps: &Capabilities) 
         max_palette_colors: MAX_PALETTE_COLORS,
     };
     let processing = options.to_processing();
+    transform(fit(raw, width, height, &matrix, &processing), &processing, MAX_PALETTE_COLORS)
+}
+
+/// Convertit un média (image, GIF, ZIP) frame par frame.
+pub fn render_bytes(bytes: &[u8], options: &RenderOptions, caps: &Capabilities) -> Result<Vec<Frame>, String> {
+    let animation = decode_image(bytes)?;
     Ok(animation
         .frames
         .iter()
         .map(|frame| {
             let raw: Vec<u8> = frame.pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
-            let mut out = transform(
-                fit(&raw, frame.width, frame.height, &matrix, &processing),
-                &processing,
-                MAX_PALETTE_COLORS,
-            );
+            let mut out = render_raw(&raw, frame.width, frame.height, options, caps);
             out.duration_ms = frame.duration_ms;
             out
         })

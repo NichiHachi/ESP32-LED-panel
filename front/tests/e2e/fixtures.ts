@@ -99,6 +99,8 @@ export interface MockOptions {
   offline?: boolean
   /** Aperçu servi à la place de la scène PNG (ex. GIF de test). */
   preview?: { body: Buffer; contentType: string }
+  /** Bande son servie par `/media/{id}/audio` (vidéo avec son). */
+  audio?: Buffer
   /** Session ouverte au chargement (défaut : connecté en tant que « alex »). */
   loggedIn?: boolean
   /** Faux : aucun compte n'existe encore (écran de création du premier compte). */
@@ -210,6 +212,22 @@ export async function mockBackend(page: Page, options: MockOptions = {}): Promis
         const index = Math.max(0, media.findIndex((m) => m.id === thumb[1]))
         const color = MEDIA_SPECS[index % MEDIA_SPECS.length][2]
         return route.fulfill({ status: 200, contentType: 'image/png', body: thumbnailPng(color, index) })
+      }
+      if (/^\/media\/[^/]+\/audio$/.test(path)) {
+        record({ method, path, body: null, seq: ++seq })
+        if (!options.audio) return route.fulfill({ status: 404, body: 'pas de son' })
+        // Comme le vrai serveur : lectures partielles (Range), indispensables au saut.
+        const audio = options.audio
+        const range = request.headers()['range']?.match(/bytes=(\d+)-(\d*)/)
+        const headers = { 'Accept-Ranges': 'bytes', 'Content-Type': 'audio/mp4' }
+        if (!range) return route.fulfill({ status: 200, headers, body: audio })
+        const start = Number(range[1])
+        const end = range[2] ? Math.min(Number(range[2]), audio.length - 1) : audio.length - 1
+        return route.fulfill({
+          status: 206,
+          headers: { ...headers, 'Content-Range': `bytes ${start}-${end}/${audio.length}` },
+          body: audio.subarray(start, end + 1),
+        })
       }
       if (/^\/media\/[^/]+\/preview$/.test(path)) {
         record({ method, path, body: new URL(request.url()).searchParams.get('v'), seq: ++seq })

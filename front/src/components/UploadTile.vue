@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useAppStore } from '@/stores/app'
 
 const props = withDefaults(defineProps<{ size?: number; wide?: boolean }>(), { size: 132, wide: false })
@@ -9,15 +9,22 @@ const input = ref<HTMLInputElement>()
 const dragging = ref(false)
 
 /** Même limite que le serveur (back/src/gallery.rs). */
-const MAX_FILE_SIZE = 50 * 1024 * 1024
-const ACCEPT = 'image/png,image/jpeg,image/gif,image/webp,application/zip,.zip'
+const MAX_FILE_SIZE = 400 * 1024 * 1024
+const ACCEPT = 'image/png,image/jpeg,image/gif,image/webp,application/zip,.zip,video/mp4,.mp4'
+
+/** « Import… 42 % » pendant l'envoi, puis « Conversion… » côté serveur. */
+const status = computed(() => {
+  if (!store.uploading) return 'Importer'
+  const ratio = store.uploadProgress ?? 0
+  return ratio < 1 ? `Import… ${Math.round(ratio * 100)} %` : 'Conversion…'
+})
 
 function send(list: FileList | null | undefined) {
   if (!list?.length) return
   const files = Array.from(list)
   const tooBig = files.filter((f) => f.size > MAX_FILE_SIZE)
   if (tooBig.length) {
-    store.error = `Fichier trop volumineux (50 Mo max) : ${tooBig.map((f) => f.name).join(', ')}`
+    store.error = `Fichier trop volumineux (400 Mo max) : ${tooBig.map((f) => f.name).join(', ')}`
     return
   }
   void store.upload(files)
@@ -49,8 +56,8 @@ function onDrop(event: DragEvent) {
     @drop.prevent="onDrop"
   >
     <span class="plus" aria-hidden="true">+</span>
-    <span class="title">{{ store.uploading ? 'Import…' : 'Importer' }}</span>
-    <span class="hint">{{ props.wide ? 'PNG · JPEG · GIF · WebP · ZIP — 50 Mo max' : 'ou glisser-déposer' }}</span>
+    <span class="title" data-testid="upload-status">{{ status }}</span>
+    <span class="hint">{{ props.wide ? 'PNG · JPEG · GIF · WebP · ZIP · MP4 — 400 Mo max' : 'ou glisser-déposer' }}</span>
     <input
       ref="input"
       class="visually-hidden"

@@ -8,6 +8,9 @@ npm run build
 ```
 
 ## 2. Serveur (sert l'API, le WebSocket des objets et l'appli web)
+Prérequis pour importer des vidéos MP4 : **ffmpeg** dans le PATH
+(`winget install Gyan.FFmpeg`).
+
 ```powershell
 cd back
 cargo run --release

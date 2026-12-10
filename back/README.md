@@ -22,6 +22,7 @@ cargo test               # tests unitaires + intégration (faux panneau et fauss
 | `LED_DATA_DIR` | `data` | Dossier des données |
 | `LED_FRONT_DIR` | `../front/dist` | Appli web servie (ignorée si absente) |
 | `LED_ADVERTISE_IP` | auto | Adresse annoncée en mDNS (sinon : IPv4 privée d'un adaptateur physique) |
+| `LED_FFMPEG` / `LED_FFPROBE` | `ffmpeg` / `ffprobe` | Outils utilisés pour importer les vidéos (doivent être dans le PATH) |
 
 ## API REST (§4.5)
 
@@ -39,11 +40,13 @@ cargo test               # tests unitaires + intégration (faux panneau et fauss
 | `PUT` | `/api/display/brightness` | `{ "value": 0..1 }` → luminosité matérielle 0..63 |
 | `POST` | `/api/display/play` | `{ "media_id": "…" }` |
 | `POST` | `/api/display/command` | `{ "action": "prev" \| "next" \| "pause" \| "resume" \| "cycle_color_mode" \| "toggle_flip_h" \| "toggle_flip_v" \| "cycle_fit_mode" }` |
-| `GET` / `POST` | `/api/media` | Liste / import multipart (champ `image`, plusieurs fichiers, 50 Mo max chacun, réduits à 128 px à l'import) |
+| `POST` | `/api/display/seek` | `{ "position_ms": … }` → la lecture saute à cette position (ramenée dans la boucle) ; `409` si le panneau est hors ligne |
+| `GET` / `POST` | `/api/media` | Liste / import multipart (champ `image`, plusieurs fichiers, 400 Mo max chacun, reçus sur disque ; `413` si trop gros). Images, GIF et ZIP : réduits à 128 px, stockés en PNG/GIF. Vidéos (MP4, MOV, MKV…) : copie légère MP4 (128 px, 25 images/s, image clé par seconde), **sans limite de durée**, lue au fil de l'eau (champ `video` du média). Le son, s'il y en a, est extrait en AAC (`video.audio = true`) |
 | `DELETE` | `/api/media/{id}` | — |
 | `GET` | `/api/media/{id}/thumbnail` | PNG |
-| `GET` | `/api/media/{id}/preview` | Rendu pour le panneau : PNG (image fixe) ou GIF animé |
-| `WS` | `/ws/app` | Rejoue le journal, puis `device_online`, `device_offline`, `display_state`, `journal` |
+| `GET` | `/api/media/{id}/preview` | Rendu pour le panneau, réglages appliqués : PNG (image fixe), GIF (animation) ou MP4 (vidéo), mis en cache |
+| `GET` | `/api/media/{id}/audio` | Bande son d'une vidéo (AAC, `Range` accepté pour les sauts) ; `404` sans son |
+| `WS` | `/ws/app` | Rejoue le journal, puis `device_online`, `device_offline`, `display_state` (avec `playback` : début, pause et durée de l'animation), `journal` |
 
 **Authentification** : toutes les routes sauf `/api/auth/status|setup|login|logout` et `/ws/device` exigent une session : cookie `led_session` (navigateur) ou `Authorization: Bearer <token>` (Postman, curl). Comptes dans `data/users.json` (mots de passe hachés Argon2), sessions de 30 jours dans `data/sessions.json`.
 
@@ -53,7 +56,7 @@ Erreurs : `400` (requête invalide), `401` (pas de session), `403` (premier comp
 
 1. L'objet envoie `{"type":"hello","id":"panel-A1B2C3","kind":"display","fw":"2.0.0","caps":{"width":64,"height":32,"chain":2,"driver":"SUM2030","max_fps":233}}`. Pour la télécommande : `"kind":"remote"` et `"caps":{"buttons":6,"pot":true}`.
 2. Le serveur répond `{"type":"welcome","brightness":48}`.
-3. Panneau : frames binaires RGB888 (`width × height × 3` octets), chacune confirmée par `{"type":"ack"}`. Une seule frame est en transit à la fois, et la suivante part une fois le délai de la frame écoulé (GIF). Réglage de luminosité : `{"type":"brightness","value":0..63}`.
+3. Panneau : frames binaires RGB888 (`width × height × 3` octets), chacune confirmée par `{"type":"ack"}`. La lecture suit une horloge (délais du GIF) : jusqu'à 4 frames peuvent être en transit sans ACK ; si le panneau prend du retard, le serveur saute des frames pour rester synchronisé. Réglage de luminosité : `{"type":"brightness","value":0..63}`.
 4. Télécommande : `{"type":"input","action":"next"}`, `{"type":"input","action":"brightness","value":0.62}`.
 
 Un objet qui n'envoie pas de `hello` dans les 10 s est déconnecté.
@@ -71,3 +74,5 @@ Un objet qui n'envoie pas de `hello` dans les 10 s est déconnecté.
 | `api.rs` | Routes REST et `/ws/app` |
 | `render.rs` · `processing.rs` · `media.rs` | Conversion, décodage, encodage PNG/GIF |
 | `discovery.rs` | Annonce mDNS |
+| `video.rs` | Vidéos via ffmpeg : copie légère à l'import, lecture à partir de n'importe quelle frame, aperçu MP4 |
+| `feed.rs` | Flux vidéo d'un panneau : thread de lecture, conversion au fil de l'eau, bouclage sans coupure |

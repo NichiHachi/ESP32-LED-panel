@@ -40,9 +40,16 @@ export function formatClock(iso: string): string {
   return new Date(iso).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 }
 
+/** Vidéo importée (convertie en animation à l'import). */
+export function isVideo(media: Media): boolean {
+  // Vidéos importées avant la lecture au fil de l'eau : stockées en GIF, reconnues au nom.
+  return !!media.video || /\.(mp4|m4v|mov|webm|mkv|avi)$/i.test(media.name)
+}
+
 export function mediaSummary(media: Media): string {
   if (!media.animated) return 'Image fixe'
-  return `GIF animé · ${media.frame_count} images · lecture en boucle`
+  const kind = isVideo(media) ? 'Vidéo' : 'GIF animé'
+  return `${kind} · ${media.frame_count} images · lecture en boucle`
 }
 
 export const ACTION_LABELS: Record<RemoteAction, string> = {
