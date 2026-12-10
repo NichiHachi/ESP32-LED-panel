@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import RangeSlider from './RangeSlider.vue'
+import ToggleSwitch from './ToggleSwitch.vue'
 import { useAppStore } from '@/stores/app'
 import { api } from '@/api/client'
 
@@ -8,6 +9,10 @@ import { api } from '@/api/client'
  * Son de la vidéo affichée, joué par le navigateur en phase avec l'horloge du
  * panneau (pause, saut, barre de progression). Réglage propre à chaque
  * appareil : rien n'est envoyé au serveur.
+ *
+ * Le bitcrush est calculé par le serveur à partir de la piste m4a : baisser la
+ * résolution (`bits`) et sous-échantillonner (`downsample`) dégrade le son
+ * petit à petit. Le lecteur reste calé sur le panneau entre deux réglages.
  */
 
 /** Au-delà : saut direct dans la piste. */
@@ -15,41 +20,77 @@ const SEEK_DRIFT_MS = 300
 /** En deçà : rien à corriger. Entre les deux : vitesse ajustée de ±3 % (inaudible). */
 const SMALL_DRIFT_MS = 40
 const SYNC_INTERVAL_MS = 200
+/** Les curseurs de bitcrush relancent un calcul serveur : on attend qu'ils s'arrêtent. */
+const APPLY_DELAY_MS = 250
 const STORAGE_KEY = 'led-panel.sound'
+
+const BITS = { min: 2, max: 16, default: 8 }
+const DOWNSAMPLE = { min: 1, max: 32, default: 4 }
 
 const store = useAppStore()
 const audio = ref<HTMLAudioElement | null>(null)
 
-function loadPrefs(): { enabled: boolean; volume: number } {
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.min(Math.max(Math.round(value), min), max) : fallback
+}
+
+function loadPrefs() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}')
     return {
       enabled: saved.enabled === true,
-      volume: typeof saved.volume === 'number' ? Math.min(Math.max(saved.volume, 0), 100) : 80,
+      volume: clampInt(saved.volume, 0, 100, 80),
+      crush: saved.crush === true,
+      bits: clampInt(saved.bits, BITS.min, BITS.max, BITS.default),
+      downsample: clampInt(saved.downsample, DOWNSAMPLE.min, DOWNSAMPLE.max, DOWNSAMPLE.default),
     }
   } catch {
-    return { enabled: false, volume: 80 }
+    return { enabled: false, volume: 80, crush: false, bits: BITS.default, downsample: DOWNSAMPLE.default }
   }
 }
 
 const prefs = loadPrefs()
 const enabled = ref(prefs.enabled)
 const volume = ref(prefs.volume)
+const crushEnabled = ref(prefs.crush)
+const bits = ref(prefs.bits)
+const downsample = ref(prefs.downsample)
+/** Réglages effectivement demandés au serveur (après l'arrêt des curseurs). */
+const applied = ref({ bits: prefs.bits, downsample: prefs.downsample })
 /** Le navigateur a refusé la lecture automatique (aucun clic depuis le chargement). */
 const blocked = ref(false)
 
+let applyTimer: ReturnType<typeof setTimeout> | undefined
+
 function savePrefs() {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: enabled.value, volume: volume.value }))
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        enabled: enabled.value,
+        volume: volume.value,
+        crush: crushEnabled.value,
+        bits: bits.value,
+        downsample: downsample.value,
+      }),
+    )
   } catch {
     /* stockage indisponible (navigation privée) : réglage gardé pour la session */
   }
 }
 
+const hasAudio = computed(() => !!store.currentMedia?.video?.audio)
+
 const src = computed(() => {
   const media = store.currentMedia
-  return media?.video?.audio ? api.audioUrl(media.id) : null
+  if (!media?.video?.audio) return null
+  return crushEnabled.value
+    ? api.bitcrushAudioUrl(media.id, applied.value.bits, applied.value.downsample)
+    : api.audioUrl(media.id)
 })
+
+/** Évite de télécharger un WAV bitcrushé tant que le son est coupé. */
+const preload = computed(() => (enabled.value ? 'auto' : 'none'))
 
 function play(el: HTMLAudioElement) {
   el.play().then(
@@ -113,23 +154,45 @@ watch(volume, (v) => {
   savePrefs()
 })
 
+watch([bits, downsample], () => {
+  savePrefs()
+  clearTimeout(applyTimer)
+  if (!crushEnabled.value) {
+    applied.value = { bits: bits.value, downsample: downsample.value }
+    return
+  }
+  applyTimer = setTimeout(() => {
+    applied.value = { bits: bits.value, downsample: downsample.value }
+  }, APPLY_DELAY_MS)
+})
+
+watch(crushEnabled, (on) => {
+  savePrefs()
+  clearTimeout(applyTimer)
+  // À l'activation, on applique tout de suite les curseurs (sans attendre).
+  if (on) applied.value = { bits: bits.value, downsample: downsample.value }
+})
+
+watch(enabled, savePrefs)
+
 watch(audio, (el) => {
   if (el) el.volume = volume.value / 100
 })
 
-// Changement de média ou de position : resynchronisation immédiate.
+// Changement de média, de réglage ou de position : resynchronisation immédiate.
 watch([src, () => store.playbackClock], () => queueMicrotask(sync))
 
 let timer: ReturnType<typeof setInterval> | undefined
 onMounted(() => (timer = setInterval(sync, SYNC_INTERVAL_MS)))
 onBeforeUnmount(() => {
   clearInterval(timer)
+  clearTimeout(applyTimer)
   audio.value?.pause()
 })
 </script>
 
 <template>
-  <div v-if="src" class="sound" data-testid="video-sound">
+  <div v-if="hasAudio" class="sound" data-testid="video-sound">
     <button
       type="button"
       class="btn btn-outline sound-btn"
@@ -165,15 +228,54 @@ onBeforeUnmount(() => {
     <button v-if="enabled && blocked" type="button" class="link-btn" data-testid="sound-blocked" @click="audio && play(audio)">
       Autoriser le son
     </button>
-    <audio ref="audio" :src="src" preload="auto" data-testid="sound-audio" />
+
+    <div class="crush" data-testid="bitcrush">
+      <ToggleSwitch v-model="crushEnabled" label="Bitcrush" :disabled="!enabled" data-testid="bitcrush-toggle" />
+      <template v-if="crushEnabled">
+        <div class="crush-control">
+          <span class="crush-label">Résolution <b>{{ bits }} bits</b></span>
+          <RangeSlider
+            v-model="bits"
+            :min="BITS.min"
+            :max="BITS.max"
+            :step="1"
+            label="Résolution du bitcrush (bits)"
+            :disabled="!enabled"
+            data-testid="bitcrush-bits"
+          />
+        </div>
+        <div class="crush-control">
+          <span class="crush-label">Sous-échantillonnage <b>1/{{ downsample }}</b></span>
+          <RangeSlider
+            v-model="downsample"
+            :min="DOWNSAMPLE.min"
+            :max="DOWNSAMPLE.max"
+            :step="1"
+            label="Sous-échantillonnage du bitcrush"
+            :disabled="!enabled"
+            data-testid="bitcrush-downsample"
+          />
+        </div>
+      </template>
+    </div>
+
+    <audio
+      ref="audio"
+      :src="src ?? undefined"
+      :preload="preload"
+      data-testid="sound-audio"
+      @loadedmetadata="sync"
+      @canplay="sync"
+    />
   </div>
 </template>
 
 <style scoped>
 .sound {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 10px 12px;
   margin-top: 10px;
   padding: 0 18px;
 }
@@ -201,6 +303,41 @@ onBeforeUnmount(() => {
   color: var(--muted);
 }
 
+.crush {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.crush :deep(.toggle-row) {
+  gap: 10px;
+  min-height: 32px;
+  font-weight: 600;
+}
+
+.crush-control {
+  display: flex;
+  flex: 1 1 160px;
+  flex-direction: column;
+  gap: 2px;
+  max-width: 240px;
+}
+
+.crush-label {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.crush-label b {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
 @media (max-width: 760px) {
   .sound {
     padding: 0;
@@ -208,6 +345,10 @@ onBeforeUnmount(() => {
 
   .volume {
     flex: 1;
+  }
+
+  .crush-control {
+    max-width: none;
   }
 }
 </style>

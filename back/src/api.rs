@@ -3,7 +3,7 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, Request, State,
+        Path, Query, Request, State,
     },
     Extension,
     http::{header, StatusCode},
@@ -20,9 +20,10 @@ use tracing::debug;
 
 use crate::{
     actions::{self, ApiError},
+    auth::CurrentUser,
+    bitcrush,
     gallery::{self, UploadedFile, MAX_FILE_SIZE},
     media::{encode_gif, encode_png},
-    auth::CurrentUser,
     models::{Capabilities, Command, RenderOptions, Who},
     render::render_file,
     state::App,
@@ -252,6 +253,86 @@ pub async fn audio(State(app): State<App>, Path(id): Path<String>, request: Requ
         return Err(ApiError::not_found("Bande son introuvable"));
     }
     response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("audio/mp4"));
+    Ok(response.into_response())
+}
+
+#[derive(Deserialize)]
+pub struct BitcrushQuery {
+    /// Résolution conservée, 2..16 (16 = source intacte).
+    #[serde(alias = "bit_depth")]
+    bits: Option<u8>,
+    /// Un échantillon gardé sur N, 1..32.
+    downsample: Option<usize>,
+}
+
+/// `GET /api/media/{id}/bitcrush_audio?bits=8&downsample=4`
+///
+/// Bande son d'une vidéo dont la qualité est progressivement réduite : moins de
+/// bits (quantification) et moins d'échantillons (maintien). Le résultat est un
+/// WAV calculé une fois puis servi comme la piste d'origine, requêtes `Range`
+/// comprises pour permettre le saut dans la piste.
+pub async fn bitcrush_audio(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Query(query): Query<BitcrushQuery>,
+    request: Request,
+) -> ApiResult<Response> {
+    let bits = query.bits.unwrap_or(8).clamp(bitcrush::MIN_BITS, bitcrush::MAX_BITS);
+    let downsample = query
+        .downsample
+        .unwrap_or(4)
+        .clamp(bitcrush::MIN_DOWNSAMPLE, bitcrush::MAX_DOWNSAMPLE);
+
+    let (source, target) = {
+        let st = app.lock();
+        let media = st.gallery.get(&id).ok_or_else(|| ApiError::not_found("Média introuvable"))?;
+        if !media.video.is_some_and(|v| v.audio) {
+            return Err(ApiError::not_found("Cette vidéo n'a pas de son"));
+        }
+        (st.gallery.audio_path(&id), st.gallery.bitcrush_path(&id, bits, downsample))
+    };
+
+    if !target.is_file() {
+        let destination = target.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            // Fichier temporaire unique : deux curseurs bougés en même temps ne
+            // s'écrasent pas, et un WAV partiel n'est jamais servi.
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default();
+            let tmp = destination.with_extension(format!("{}-{unique}.tmp", std::process::id()));
+            if let Err(e) = bitcrush::render_m4a(&source, &tmp, bits, downsample) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            if std::fs::rename(&tmp, &destination).is_err() {
+                // Windows refuse de remplacer un fichier existant par un renommage.
+                let copied = std::fs::copy(&tmp, &destination);
+                let _ = std::fs::remove_file(&tmp);
+                copied.map_err(|e| format!("écriture du WAV impossible : {e}"))?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+        // Une seule variante par média : les essais de curseurs ne remplissent
+        // pas le disque (un WAV stéréo de plusieurs minutes pèse vite 40 Mo).
+        app.lock().gallery.prune_bitcrush(&id, &target);
+    }
+
+    use tower::ServiceExt;
+    let mut response = tower_http::services::ServeFile::new(target)
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|never| match never {});
+    if response.status() == StatusCode::NOT_FOUND {
+        return Err(ApiError::not_found("Bande son introuvable"));
+    }
+    response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("audio/wav"));
+    response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
     Ok(response.into_response())
 }
 

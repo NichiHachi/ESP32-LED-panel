@@ -398,4 +398,27 @@ test.describe('Son de la vidéo', () => {
       .poll(() => page.getByTestId('sound-audio').evaluate((el) => (el as HTMLAudioElement).paused), { timeout: 10_000 })
       .toBe(false)
   })
+
+  test('bitcrush paramétrable depuis le panneau', async ({ page }) => {
+    await videoWithSound(page, 1200)
+    await page.goto('/')
+    await page.getByTestId('sound-toggle').click()
+    const src = () => page.getByTestId('sound-audio').getAttribute('src')
+    await expect.poll(src).toMatch(/\/audio$/)
+    await expect(page.getByTestId('bitcrush-bits')).toHaveCount(0)
+
+    await page.getByRole('switch', { name: 'Bitcrush' }).click()
+    await expect.poll(src).toContain('/bitcrush_audio?bits=8&downsample=4')
+    await expect(page.getByTestId('bitcrush-bits')).toBeVisible()
+
+    await page.getByTestId('bitcrush-bits').fill('4')
+    await page.getByTestId('bitcrush-downsample').fill('8')
+    // Les curseurs sont regroupés : un seul calcul après leur arrêt.
+    await expect.poll(src, { timeout: 10_000 }).toContain('/bitcrush_audio?bits=4&downsample=8')
+
+    // Réglages gardés au rechargement : la source bitcrush est demandée directement.
+    await page.reload()
+    await expect(page.getByTestId('bitcrush-bits')).toHaveValue('4')
+    await expect.poll(src).toContain('/bitcrush_audio?bits=4&downsample=8')
+  })
 })

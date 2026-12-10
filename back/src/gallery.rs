@@ -228,6 +228,8 @@ pub fn delete(app: &App, id: &str, who: &Who) -> Result<(), ApiError> {
     };
     let media = st.gallery.items.remove(index);
     st.preview_cache.clear();
+    // Variantes bitcrush calculées à la demande : elles ne servent plus à rien.
+    st.gallery.remove_bitcrush(&media.id);
     let audio = media.video.is_some_and(|v| v.audio).then(|| st.gallery.audio_path(&media.id));
     for path in [st.gallery.file_path(&media), st.gallery.thumbnail_path(&media.id)].into_iter().chain(audio) {
         if let Err(e) = fs::remove_file(&path) {

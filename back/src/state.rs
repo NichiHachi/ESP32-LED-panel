@@ -101,6 +101,40 @@ impl Gallery {
         self.dir.join(format!("{id}.audio.m4a"))
     }
 
+    /// Variante bitcrush de la bande son (WAV), calculée à la demande puis
+    /// réutilisée. Le nom contient les réglages : changer un curseur produit
+    /// une nouvelle variante.
+    pub fn bitcrush_path(&self, id: &str, bits: u8, downsample: usize) -> PathBuf {
+        self.dir.join(format!("{id}.crush.b{bits}.d{downsample}.wav"))
+    }
+
+    /// Ne garde que la variante bitcrush `keep` pour un média : les curseurs ne
+    /// remplissent pas le disque au fil des essais.
+    pub fn prune_bitcrush(&self, id: &str, keep: &Path) {
+        let prefix = format!("{id}.crush.");
+        let Ok(entries) = fs::read_dir(&self.dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Les fichiers `.tmp` peuvent appartenir à une génération concurrente.
+            if path != keep && name.starts_with(&prefix) && !name.ends_with(".tmp") {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Supprime toutes les variantes bitcrush d'un média (média supprimé).
+    pub fn remove_bitcrush(&self, id: &str) {
+        let prefix = format!("{id}.crush.");
+        let Ok(entries) = fs::read_dir(&self.dir) else { return };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<&Media> {
         self.items.iter().find(|m| m.id == id)
     }
