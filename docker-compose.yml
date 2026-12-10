@@ -13,7 +13,8 @@ services:
       # Décommentez pour forcer l'IP annoncée en mDNS :
       # - LED_ADVERTISE_IP=192.168.1.113
     volumes:
-      - back-data:/data
+      # Mêmes données que `cargo run` (back/data) : ne pas lancer les deux en même temps.
+      - ./back/data:/data
 
   front:
     build:
@@ -22,9 +23,6 @@ services:
     container_name: esp-led-front
     restart: unless-stopped
     ports:
-      - "8080:80"
+      - "5173:80"
     depends_on:
       - back
-
-volumes:
-  back-data:
