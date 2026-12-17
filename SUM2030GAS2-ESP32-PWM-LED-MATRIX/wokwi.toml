@@ -1,0 +1,7 @@
+# Simulation de la télécommande avec "Wokwi for VS Code".
+# 1. pio run -e remote-wokwi        (Wokwi ne compile pas : il lance ce firmware)
+# 2. F1 > "Wokwi: Start Simulator"  (le schéma est dans diagram.json)
+[wokwi]
+version = 1
+firmware = '.pio/build/remote-wokwi/firmware.bin'
+elf = '.pio/build/remote-wokwi/firmware.elf'

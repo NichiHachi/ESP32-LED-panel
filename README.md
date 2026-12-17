@@ -33,7 +33,7 @@ Un panneau LED RGB de **64 × 32 pixels**, piloté par un ESP32, qui affiche des
         └──◄ Télécommande (ESP32, simulée dans Wokwi)
 ```
 
-Le serveur fait tout le travail : il convertit chaque média à la taille du panneau et lui envoie des images prêtes à afficher. Le panneau se contente de les afficher.
+Le serveur convertit chaque média à la taille du panneau et lui envoie des images prêtes à afficher. Le panneau se contente de les afficher.
 
 ## Structure du dépôt
 
@@ -41,7 +41,7 @@ Le serveur fait tout le travail : il convertit chaque média à la taille du pan
 |---|---|
 | [`back/`](back/) | Serveur Rust (Axum) : API REST, WebSockets, conversion des médias. Il sert aussi l'application web |
 | [`front/`](front/) | Application web (Vue 3 + TypeScript + Vite) |
-| [`SUM2033GAS2-ESP32-PWM-LED-MATRIX/`](SUM2033GAS2-ESP32-PWM-LED-MATRIX/) | Firmwares PlatformIO : panneau et télécommande |
+| [`SUM2030GAS2-ESP32-PWM-LED-MATRIX/`](SUM2030GAS2-ESP32-PWM-LED-MATRIX/) | Firmwares PlatformIO : panneau et télécommande. C'est une librairie par xmake que nous avons modifié pour l'adapter à notre puce pilote |
 | [`docs/`](docs/) | Conception, maquettes, diagrammes, rapport |
 | `emulator.py` | Émulateur du panneau sur PC (pygame), pour travailler sans le matériel |
 
@@ -91,6 +91,8 @@ docker compose up -d --build
 
 L'application est alors sur **http://localhost:5173**. Les données restent dans `back/data/`, partagées avec `cargo run` : ne lance pas les deux en même temps.
 
+ATTENTION !! Le docker n'est pas encore opérationnel et bloque actuellement le réseau 
+
 ---
 
 ## Connecter le panneau LED
@@ -100,7 +102,7 @@ L'application est alors sur **http://localhost:5173**. Les données restent dans
 Branche l'ESP32-S3 par son port USB **« UART »**, puis :
 
 ```bash
-cd SUM2033GAS2-ESP32-PWM-LED-MATRIX
+cd SUM2030GAS2-ESP32-PWM-LED-MATRIX
 pio run -e esp32-s3-zero -t upload
 ```
 
@@ -134,7 +136,7 @@ pio device monitor -b 115200
 La télécommande est simulée avec l'extension VS Code **Wokwi Simulator**. Le firmware qui tourne dans la simulation est le vrai firmware, et il se connecte au serveur comme une vraie carte.
 
 1. Installe l'extension **Wokwi Simulator**, puis F1 > « Wokwi: Request a New License ».
-2. Ouvre le dossier `SUM2033GAS2-ESP32-PWM-LED-MATRIX` dans VS Code.
+2. Ouvre le dossier `SUM2030GAS2-ESP32-PWM-LED-MATRIX` dans VS Code.
 3. Lance le serveur, puis compile la télécommande :
    ```bash
    pio run -e remote-wokwi

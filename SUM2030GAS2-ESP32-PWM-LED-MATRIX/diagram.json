@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "author": "LED Panel",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btnPrev",
+      "top": -96,
+      "left": -220,
+      "attrs": { "color": "blue", "label": "◀ Préc.", "key": "ArrowLeft" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btnNext",
+      "top": -96,
+      "left": -120,
+      "attrs": { "color": "blue", "label": "Suiv. ▶", "key": "ArrowRight" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btnColor",
+      "top": -10,
+      "left": -220,
+      "attrs": { "color": "green", "label": "Couleur (C)", "key": "c" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btnFit",
+      "top": -10,
+      "left": -120,
+      "attrs": { "color": "yellow", "label": "Fit (F)", "key": "f" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btnFlipH",
+      "top": 76,
+      "left": -220,
+      "attrs": { "color": "white", "label": "Miroir H (H)", "key": "h" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btnFlipV",
+      "top": 76,
+      "left": -120,
+      "attrs": { "color": "white", "label": "Miroir V (V)", "key": "v" }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "pot",
+      "top": 170,
+      "left": -190,
+      "attrs": { "value": "620" }
+    },
+    { "type": "wokwi-led", "id": "led", "top": -70, "left": 180, "attrs": { "color": "green", "label": "État" } },
+    { "type": "wokwi-resistor", "id": "r1", "top": 20, "left": 170, "rotate": 90, "attrs": { "value": "220" } }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+
+    [ "btnPrev:1.l", "esp:25", "blue", [ "h0" ] ],
+    [ "btnPrev:2.l", "esp:GND.1", "black", [ "h0" ] ],
+    [ "btnNext:1.l", "esp:26", "blue", [ "h0" ] ],
+    [ "btnNext:2.l", "esp:GND.1", "black", [ "h0" ] ],
+    [ "btnColor:1.l", "esp:27", "green", [ "h0" ] ],
+    [ "btnColor:2.l", "esp:GND.1", "black", [ "h0" ] ],
+    [ "btnFit:1.l", "esp:16", "gold", [ "h0" ] ],
+    [ "btnFit:2.l", "esp:GND.1", "black", [ "h0" ] ],
+    [ "btnFlipH:1.l", "esp:14", "gray", [ "h0" ] ],
+    [ "btnFlipH:2.l", "esp:GND.1", "black", [ "h0" ] ],
+    [ "btnFlipV:1.l", "esp:13", "gray", [ "h0" ] ],
+    [ "btnFlipV:2.l", "esp:GND.1", "black", [ "h0" ] ],
+
+    [ "pot:SIG", "esp:34", "orange", [ "h0" ] ],
+    [ "pot:VCC", "esp:3V3", "red", [ "h0" ] ],
+    [ "pot:GND", "esp:GND.1", "black", [ "h0" ] ],
+
+    [ "esp:2", "r1:2", "green", [ "h0" ] ],
+    [ "r1:1", "led:A", "green", [ "v0" ] ],
+    [ "led:C", "esp:GND.2", "black", [ "v0" ] ]
+  ],
+  "dependencies": {}
+}
