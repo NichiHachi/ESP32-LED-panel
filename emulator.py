@@ -1,9 +1,10 @@
 import asyncio
+import json
 import sys
 import pygame
 import websockets
 
-WIDTH = 32
+WIDTH = 64
 HEIGHT = 32
 PIXEL_SIZE = 16
 SERPENTINE = False
@@ -70,11 +71,16 @@ def render(data, state: EmulatorState):
 
 
 async def run_emulator():
-    uri = "ws://127.0.0.1:18080/esp/ws"
+    uri = "ws://127.0.0.1:18080/ws/device"
     print(f"Connexion à {uri}...")
 
     try:
         async with websockets.connect(uri) as ws:
+            # Présentation comme un panneau (docs/conception.md §4.4).
+            await ws.send(json.dumps({
+                "type": "hello", "id": "panel-EMU000", "kind": "display", "fw": "emulator",
+                "caps": {"width": WIDTH, "height": HEIGHT, "chain": 1, "driver": "EMULATOR", "max_fps": 60},
+            }))
             print("Connecté au serveur Rust ! En attente de frames...")
 
             while state.is_running:
@@ -106,7 +112,9 @@ async def run_emulator():
                 # 2. Réception du flux binaire
                 try:
                     msg = await asyncio.wait_for(ws.recv(), timeout=0.01)
-                    if isinstance(msg, bytes):
+                    if isinstance(msg, str):
+                        print(f"Serveur : {msg}")
+                    elif isinstance(msg, bytes):
                         state.last_frame = msg
                         render(msg, state)
 
@@ -131,7 +139,7 @@ async def run_emulator():
                             await asyncio.sleep(state.delay)
 
                         if state.is_running:
-                            await ws.send("ACK")
+                            await ws.send(json.dumps({"type": "ack"}))
 
                 except asyncio.TimeoutError:
                     pass

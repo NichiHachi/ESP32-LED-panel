@@ -5,5 +5,3 @@
 .vscode/ipch
 main_debug.cpp
 main_new.cpp
-include/secrets.h
-include/secrets_data.h

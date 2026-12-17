@@ -1,27 +1,18 @@
 import { fileURLToPath, URL } from 'node:url'
-
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
-import vueDevTools from 'vite-plugin-vue-devtools'
 
-// https://vite.dev/config/
+const backend = process.env.BACKEND_URL ?? 'http://localhost:18080'
+
 export default defineConfig({
-  plugins: [
-    vue(),
-    vueDevTools(),
-  ],
+  plugins: [vue()],
   resolve: {
-    alias: {
-      '@': fileURLToPath(new URL('./src', import.meta.url)),
-    },
+    alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
   },
   server: {
     proxy: {
-      '/api': {
-        target: 'http://localhost:18080',
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/api\/config/, '/config').replace(/^\/api\/process/, ''),
-      },
+      '/api': { target: backend, changeOrigin: true },
+      '/ws': { target: backend.replace(/^http/, 'ws'), ws: true },
     },
   },
 })

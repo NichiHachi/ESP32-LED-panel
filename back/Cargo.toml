@@ -1,19 +1,28 @@
 [package]
 name = "esp-led-manager"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 
 [dependencies]
+argon2 = "0.5"
+# Générateur aléatoire du système (sels Argon2, jetons de session).
+rand_core = { version = "0.6", features = ["getrandom"] }
 axum = { version = "0.8", features = ["multipart", "ws"] }
-base64 = "0.23.1"
+chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
+if-addrs = "0.13"
 image = { version = "0.25", features = ["gif", "jpeg", "png", "webp"] }
+mdns-sd = "0.13"
 multer = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
-zip = "8.6.0"
 tower = "0.5.3"
+tower-http = { version = "0.6", features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-reqwest = "0.13.5"
+zip = "8.6.0"
+
+[dev-dependencies]
+tempfile = "3"
+tokio-tungstenite = "0.26"
