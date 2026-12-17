@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod api;
 pub mod auth;
+pub mod bitcrush;
 pub mod device_ws;
 pub mod discovery;
 pub mod feed;
@@ -47,6 +48,7 @@ pub fn router(app: App) -> Router {
         .route("/api/media/{id}/thumbnail", get(api::thumbnail))
         .route("/api/media/{id}/preview", get(api::preview))
         .route("/api/media/{id}/audio", get(api::audio))
+        .route("/api/media/{id}/bitcrush_audio", get(api::bitcrush_audio))
         .route("/ws/app", get(api::app_socket))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require_auth));
 

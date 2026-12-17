@@ -89,6 +89,12 @@ export const api = {
   thumbnailUrl: (id: string) => `${BASE}/media/${encodeURIComponent(id)}/thumbnail`,
   /** Bande son d'une vidéo (AAC), lue en phase avec le panneau. */
   audioUrl: (id: string) => `${BASE}/media/${encodeURIComponent(id)}/audio`,
+  /**
+   * Bande son dégradée (WAV) : `bits` 2..16 et `downsample` 1..32. Le serveur
+   * décode le m4a, applique le bitcrush et garde la durée de la piste.
+   */
+  bitcrushAudioUrl: (id: string, bits: number, downsample: number) =>
+    `${BASE}/media/${encodeURIComponent(id)}/bitcrush_audio?bits=${bits}&downsample=${downsample}`,
   /** Rendu converti pour le panneau : PNG (image fixe) ou GIF animé. */
   previewUrl: (id: string, version: string) =>
     `${BASE}/media/${encodeURIComponent(id)}/preview?v=${encodeURIComponent(version)}`,

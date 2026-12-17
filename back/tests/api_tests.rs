@@ -555,8 +555,10 @@ async fn import_video_mp4() {
     assert_eq!(&first[4..8], b"ftyp", "MP4 lisible par le navigateur");
     let (_, second, _) = server.call("GET", &format!("/api/media/{id}/preview"), None).await;
     assert_eq!(first, second);
-    // Pas de son dans la mire : pas de bande son.
+    // Pas de son dans la mire : pas de bande son, ni de bitcrush.
     let (code, _, _) = server.call("GET", &format!("/api/media/{id}/audio"), None).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, _, _) = server.call("GET", &format!("/api/media/{id}/bitcrush_audio"), None).await;
     assert_eq!(code, StatusCode::NOT_FOUND);
 }
 
@@ -604,10 +606,90 @@ async fn video_avec_son() {
     let (code, _, _) = server.call_as(None, "GET", &format!("/api/media/{id}/audio"), None).await;
     assert_eq!(code, StatusCode::UNAUTHORIZED);
 
+    // Bitcrush : WAV à la même durée, même fréquence et mêmes canaux que la source.
+    let bitcrush_uri = format!("/api/media/{id}/bitcrush_audio?bits=4&downsample=4");
+    let (code, wav, ty) = server.call("GET", &bitcrush_uri, None).await;
+    assert_eq!(
+        (code, ty.as_str()),
+        (StatusCode::OK, "audio/wav"),
+        "{}",
+        String::from_utf8_lossy(&wav)
+    );
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(&wav[8..12], b"WAVE");
+    let channels = u16::from_le_bytes([wav[22], wav[23]]);
+    let sample_rate = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]);
+    assert_eq!(channels, 2);
+    assert!(sample_rate > 0);
+    assert_eq!(wav_bits(&wav), 16, "≤ 16 bits : WAV entier 16 bits");
+    let seconds = wav_data_len(&wav) as f64 / (channels as f64 * 2.0 * sample_rate as f64);
+    assert!((1.8..=2.2).contains(&seconds), "durée conservée : {seconds} s");
+
+    // Au-delà de 16 bits (jusqu'à 64) : WAV flottant 32 bits, même durée.
+    let (code, wav64, _) = server.call("GET", &format!("/api/media/{id}/bitcrush_audio?bits=64&downsample=1"), None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(wav_bits(&wav64), 32, "> 16 bits : WAV flottant 32 bits");
+    let seconds = wav_data_len(&wav64) as f64 / (channels as f64 * 4.0 * sample_rate as f64);
+    assert!((1.8..=2.2).contains(&seconds), "durée conservée en 64 bits : {seconds} s");
+    // Valeur au-delà de la borne ramenée à 64 bits (même fichier).
+    let (_, wav_max, _) = server.call("GET", &format!("/api/media/{id}/bitcrush_audio?bits=200&downsample=1"), None).await;
+    assert_eq!(wav_max, wav64);
+
+    // Lecture partielle : le WAV est servi comme l'audio d'origine.
+    let request = Request::builder()
+        .uri(&bitcrush_uri)
+        .header(header::AUTHORIZATION, format!("Bearer {}", server.token.as_deref().unwrap()))
+        .header(header::RANGE, "bytes=0-15")
+        .body(Body::empty())
+        .unwrap();
+    let response = server.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let part = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&part[..], &wav[..16]);
+
+    // Un seul WAV gardé par média : changer les réglages remplace l'ancien.
+    let (code, _, _) = server
+        .call("GET", &format!("/api/media/{id}/bitcrush_audio?bits=6&downsample=8"), None)
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    let media_dir = server._dir.path().join("media");
+    let prefix = format!("{id}.crush.");
+    let variants = || {
+        std::fs::read_dir(&media_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .count()
+    };
+    assert_eq!(variants(), 1, "une seule variante bitcrush conservée");
+
     // Supprimée avec la vidéo.
     let (code, _, _) = server.call("DELETE", &format!("/api/media/{id}"), None).await;
     assert_eq!(code, StatusCode::NO_CONTENT);
     assert!(!audio_file.exists());
+    assert_eq!(variants(), 0, "variantes bitcrush supprimées avec la vidéo");
+}
+
+/// Chunk d'un WAV (RIFF) : (contenu) du premier chunk `id`.
+fn wav_chunk<'a>(wav: &'a [u8], id: &[u8; 4]) -> &'a [u8] {
+    let mut at = 12;
+    while at + 8 <= wav.len() {
+        let len = u32::from_le_bytes(wav[at + 4..at + 8].try_into().unwrap()) as usize;
+        if &wav[at..at + 4] == id {
+            return &wav[at + 8..(at + 8 + len).min(wav.len())];
+        }
+        at += 8 + len + (len & 1);
+    }
+    panic!("chunk {} absent", String::from_utf8_lossy(id));
+}
+
+fn wav_bits(wav: &[u8]) -> u16 {
+    let fmt = wav_chunk(wav, b"fmt ");
+    u16::from_le_bytes([fmt[14], fmt[15]])
+}
+
+fn wav_data_len(wav: &[u8]) -> usize {
+    wav_chunk(wav, b"data").len()
 }
 
 /// Indice de frame d'après le rouge du pixel central (frames de test : rouge = i × step).

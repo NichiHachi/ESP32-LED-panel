@@ -213,13 +213,15 @@ export async function mockBackend(page: Page, options: MockOptions = {}): Promis
         const color = MEDIA_SPECS[index % MEDIA_SPECS.length][2]
         return route.fulfill({ status: 200, contentType: 'image/png', body: thumbnailPng(color, index) })
       }
-      if (/^\/media\/[^/]+\/audio$/.test(path)) {
+      if (/^\/media\/[^/]+\/(audio|bitcrush_audio)$/.test(path)) {
         record({ method, path, body: null, seq: ++seq })
         if (!options.audio) return route.fulfill({ status: 404, body: 'pas de son' })
         // Comme le vrai serveur : lectures partielles (Range), indispensables au saut.
+        // Le bitcrush renvoie un WAV ; le contenu importe peu ici, seul le calage compte.
         const audio = options.audio
+        const crunchy = path.endsWith('/bitcrush_audio')
         const range = request.headers()['range']?.match(/bytes=(\d+)-(\d*)/)
-        const headers = { 'Accept-Ranges': 'bytes', 'Content-Type': 'audio/mp4' }
+        const headers = { 'Accept-Ranges': 'bytes', 'Content-Type': crunchy ? 'audio/wav' : 'audio/mp4' }
         if (!range) return route.fulfill({ status: 200, headers, body: audio })
         const start = Number(range[1])
         const end = range[2] ? Math.min(Number(range[2]), audio.length - 1) : audio.length - 1
